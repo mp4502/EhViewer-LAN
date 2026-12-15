@@ -6,7 +6,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 
-from PyQt5.QtCore import QBuffer, QIODevice, Qt
+from PyQt5.QtCore import QBuffer, QIODevice, QPoint, Qt
 from PyQt5.QtGui import QImage
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
@@ -32,6 +32,8 @@ class Phone(BaseHTTPRequestHandler):
         elif self.path == "/api/phone/reader/7":
             payload = {"pages": 5, "progress": 2}
         elif self.path.startswith("/api/phone/page/7/"):
+            index = int(self.path.rsplit("/", 1)[1])
+            self.server.page_requests.append(index)
             payload = self.server.image
         elif self.path == "/api/downloads":
             payload = [{"state": 3, "info": {"gid": 7, "titleJpn": "山海", "pages": 4}}]
@@ -78,6 +80,7 @@ class ReaderTest(unittest.TestCase):
         self.phone = ThreadingHTTPServer(("127.0.0.1", 0), Phone)
         self.phone.enhanced = False
         self.phone.writes = []
+        self.phone.page_requests = []
         self.phone.offline = Event()
         self.phone.expired = Event()
         self.phone.fetching = Event()
@@ -102,6 +105,9 @@ class ReaderTest(unittest.TestCase):
     def tearDown(self):
         self.phone.release.set()
         self.window.close()
+        # Window.close() waits asynchronously for the phone's last ACK.
+        # Keep the server and Qt event loop alive until the window closes.
+        self.wait_for(lambda: not self.window.isVisible())
         self.phone.shutdown()
         self.phone.server_close()
 
@@ -172,3 +178,39 @@ class ReaderTest(unittest.TestCase):
             ("/api/phone/7/save", {"page": 2}),
             ("/api/phone/7/progress", {"page": 0}),
         ])
+
+    def open_reader(self, mode, preload=0):
+        self.phone.enhanced = True
+        self.phone.release.set()
+        self.connect()
+        reader = self.window.reader
+        reader.mode.setCurrentIndex(mode)
+        reader.preload.setCurrentIndex(reader.preload.findData(preload))
+        library = self.window.library
+        library.open_item(library.model.index(0))
+        self.wait_for(lambda: reader.latest_page == 2 and not reader.sending_progress)
+        return reader
+
+    def test_keys_swipe_and_prefetch_do_not_advance_saved_page(self):
+        reader = self.open_reader(0, 3)
+        self.wait_for(lambda: 4 in reader.cache)
+        self.assertEqual(self.phone.page_requests, [2, 3, 4])
+        self.assertEqual(self.phone.writes, [("/api/phone/7/progress", {"page": 2})])
+        QTest.keyClick(reader.view, Qt.Key_Right)
+        self.assertEqual(reader.index, 3)
+        reader.mode.setCurrentIndex(1)
+        QTest.keyClick(reader.view, Qt.Key_Left)
+        self.assertEqual(reader.index, 4)
+        QTest.keyClick(reader.view, Qt.Key_Right)
+        self.assertEqual(reader.index, 3)
+        target = reader.view.viewport()
+        QTest.mousePress(target, Qt.LeftButton, pos=QPoint(90, 80))
+        QTest.mouseRelease(target, Qt.LeftButton, pos=QPoint(210, 80))
+        self.assertEqual(reader.index, 4)
+        QTest.keyClick(reader.view, Qt.Key_Space, Qt.ShiftModifier)
+        self.assertEqual(reader.index, 3)
+        self.assertEqual(self.phone.page_requests.count(3), 1)
+        reader.leave()
+        self.wait_for(self.window.library.isVisible)
+        self.assertFalse(reader.buffer.loading)
+        self.assertFalse(reader.cache)

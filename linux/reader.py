@@ -15,6 +15,7 @@ from pages import PageBuffer
 
 class PageView(QGraphicsView):
     turned = pyqtSignal(int)
+    swiped = pyqtSignal(int)
 
     def __init__(self):
         super().__init__()
@@ -26,8 +27,11 @@ class PageView(QGraphicsView):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.zoom = 1.0
+        self.pressed = None
+        self.wheel_distance = 0
 
     def display(self, pixmap):
+        self.pressed = None
         self.scene().clear()
         self.scene().addPixmap(pixmap)
         self.setSceneRect(0, 0, pixmap.width(), pixmap.height())
@@ -50,13 +54,35 @@ class PageView(QGraphicsView):
             self.fit()
 
     def wheelEvent(self, event):
-        delta = event.angleDelta().y()
+        motion = event.pixelDelta() if not event.pixelDelta().isNull() else event.angleDelta()
+        horizontal = abs(motion.x()) > abs(motion.y())
+        delta = motion.x() if horizontal else motion.y()
+        if not delta:
+            return
         if event.modifiers() & Qt.ControlModifier:
             self.magnify(1.25 if delta > 0 else 0.8)
         elif self.zoom > 1:
             super().wheelEvent(event)
-        elif abs(delta) >= 60:
-            self.turned.emit(-1 if delta > 0 else 1)
+        else:
+            if delta * self.wheel_distance < 0 or event.phase() == Qt.ScrollBegin:
+                self.wheel_distance = 0
+            self.wheel_distance += delta
+            if abs(self.wheel_distance) >= 100:
+                self.wheel_distance = 0
+                (self.swiped if horizontal else self.turned).emit(-1 if delta > 0 else 1)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.zoom == 1:
+            self.pressed = event.pos()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        start, self.pressed = self.pressed, None
+        super().mouseReleaseEvent(event)
+        if start is not None and self.zoom == 1:
+            delta = event.pos() - start
+            if abs(delta.x()) > max(48, abs(delta.y())):
+                self.swiped.emit(-1 if delta.x() > 0 else 1)
 
 
 class Reader(QWidget):
@@ -82,6 +108,9 @@ class Reader(QWidget):
         back.clicked.connect(self.leave)
         self.title = QLabel(textFormat=Qt.PlainText)
         self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.mode = QComboBox()
+        self.mode.addItems(["单页正向", "单页反向"])
+        self.mode.setToolTip("正向按 → 翻到下一页，反向按 ← 翻到下一页。")
         fit = QPushButton("适应窗口")
         smaller = QPushButton("−")
         larger = QPushButton("+")
@@ -92,7 +121,7 @@ class Reader(QWidget):
         header.addWidget(back)
         header.addSpacing(8)
         header.addWidget(self.title, 1)
-        for button in (smaller, fit, larger, fullscreen):
+        for button in (self.mode, smaller, fit, larger, fullscreen):
             header.addWidget(button)
 
         self.actions = QWidget()
@@ -113,6 +142,7 @@ class Reader(QWidget):
 
         self.view = PageView()
         self.view.turned.connect(self.turn)
+        self.view.swiped.connect(self.horizontal_turn)
         fit.clicked.connect(self.view.fit)
         smaller.clicked.connect(lambda: self.view.magnify(0.8))
         larger.clicked.connect(lambda: self.view.magnify(1.25))
@@ -161,11 +191,19 @@ class Reader(QWidget):
         layout.addWidget(self.content, 1)
         layout.addLayout(footer)
         for key, action in (
-            ("Left", lambda: self.turn(-1)), ("PgUp", lambda: self.turn(-1)),
-            ("Right", lambda: self.turn(1)), ("PgDown", lambda: self.turn(1)),
+            ("Left", lambda: self.horizontal_turn(-1)), ("Right", lambda: self.horizontal_turn(1)),
+            ("Up", lambda: self.turn(-1)), ("Down", lambda: self.turn(1)),
+            ("PgUp", lambda: self.turn(-1)), ("PgDown", lambda: self.turn(1)),
+            ("Shift+Space", lambda: self.turn(-1)), ("Space", lambda: self.turn(1)),
+            ("Home", lambda: self.show_page(0)), ("End", lambda: self.show_page(len(self.pages) - 1)),
+            ("R", self.retry_page),
             ("F11", self.toggle_fullscreen), ("Escape", self.escape),
         ):
-            QShortcut(QKeySequence(key), self, activated=action)
+            shortcut = QShortcut(QKeySequence(key), self, activated=action)
+            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+
+    def horizontal_turn(self, delta):
+        self.turn(-delta if self.mode.currentIndex() == 1 else delta)
 
     def toggle_fullscreen(self):
         window = self.window()
@@ -207,6 +245,7 @@ class Reader(QWidget):
         self.index = 0
         self.direction = 1
         self.view.scene().clear()
+        self.view.wheel_distance = 0
         self.title.clear()
 
     def open_gallery(self, gallery):
