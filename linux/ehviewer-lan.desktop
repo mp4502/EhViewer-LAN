@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=EhViewer LAN
+Name[zh_CN]=EhViewer 局域网阅读器
+Comment=Read galleries shared by EhViewer on your phone
+Comment[zh_CN]=阅读手机上通过 EhViewer 共享的画册
+Exec=ehviewer-lan
+Icon=ehviewer-lan
+Terminal=false
+Categories=Graphics;Viewer;
