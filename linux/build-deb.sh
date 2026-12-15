@@ -27,7 +27,7 @@ chmod 755 "$stage/usr/bin/ehviewer-lan"
 
 cat > "$stage/DEBIAN/control" <<'EOF'
 Package: ehviewer-lan
-Version: 0.2.0
+Version: 0.3.0
 Section: graphics
 Priority: optional
 Architecture: all

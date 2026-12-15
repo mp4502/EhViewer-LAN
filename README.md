@@ -4,20 +4,20 @@
 
 ## 下载安装包
 
-在 [GitHub Releases](https://github.com/mp4502/EhViewer-LAN/releases) 下载同一版本的 Android 和 Linux 安装包。大多数 64 位安卓手机选择第一项。
+在 [GitHub Releases](https://github.com/mp4502/EhViewer-LAN/releases) 下载 Android 0.2.0 预览版。Linux 阅读器 0.3.0 兼容这版手机端，在本仓库根目录运行 `sh linux/build-deb.sh` 即可生成新版安装包。大多数 64 位安卓手机选择第一项。
 
-| 设备 | 0.2.0 预览版安装包 |
+| 设备 | 安装包 |
 | --- | --- |
 | Android 8.0 及以上，ARM64 手机 | `EhViewer-LAN-0.2.0-arm64-v8a-debug.apk` |
 | Android 8.0 及以上，x86-64 设备或模拟器 | `EhViewer-LAN-0.2.0-x86_64-debug.apk` |
-| Debian / Ubuntu，ARM64 或 x86-64 | `ehviewer-lan_0.2.0_all.deb` |
+| Debian / Ubuntu，ARM64 或 x86-64 | `ehviewer-lan_0.3.0_all.deb` |
 
 Android 预览版使用调试签名，包名为 `moe.tarsin.ehviewer.debug`。它有独立的应用数据。安装后请在这个版本中配置站点、登录状态和下载目录。
 
 在 Linux 安装包所在目录运行以下命令。APT 会安装当前架构的 Python 3、Qt 5 和图片解码依赖。
 
 ```sh
-sudo apt install ./ehviewer-lan_0.2.0_all.deb
+sudo apt install ./ehviewer-lan_0.3.0_all.deb
 ehviewer-lan
 ```
 
