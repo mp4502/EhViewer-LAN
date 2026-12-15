@@ -1,0 +1,13 @@
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+index 7086327..3c94dc2 100644
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -61,7 +61,7 @@ ExternalProject_Add(
+         GIT_SHALLOW 1
+         GIT_CONFIG core.autocrlf=input
+         CONFIGURE_COMMAND ${CONFIGURE_COMMAND}
+-        BUILD_COMMAND ${WSL} make -j4 libnettle.a
++        BUILD_COMMAND ${WSL} make -j4 ARFLAGS=rv libnettle.a
+         INSTALL_COMMAND ""
+         BUILD_IN_SOURCE 1
+         BUILD_BYPRODUCTS <SOURCE_DIR>/libnettle.a
