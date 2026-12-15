@@ -1,0 +1,294 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -251,6 +251,8 @@
+ 
+     debugImplementation(libs.compose.ui.tooling)
+     implementation(libs.compose.ui.tooling.preview)
++
++    testImplementation("junit:junit:4.13.2")
+ }
+ 
+ kotlin {
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/client/EhEngine.kt b/app/src/main/kotlin/com/hippo/ehviewer/client/EhEngine.kt
+--- a/app/src/main/kotlin/com/hippo/ehviewer/client/EhEngine.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/client/EhEngine.kt
+@@ -410,7 +410,7 @@
+         }
+     }.fetchUsingAsText(String::parseAs)
+ 
+-    suspend fun fillGalleryListByApi(galleryInfoList: List<GalleryInfo>, referer: String? = null) = galleryInfoList.chunked(MAX_REQUEST_SIZE).chunked(MAX_SEQUENTIAL_REQUESTS).forEachIndexed { index, chunk ->
++    suspend fun fillGalleryListByApi(galleryInfoList: List<GalleryInfo>, referer: String? = null, skipErrors: Boolean = false) = galleryInfoList.chunked(MAX_REQUEST_SIZE).chunked(MAX_SEQUENTIAL_REQUESTS).forEachIndexed { index, chunk ->
+         if (index != 0) {
+             delay(REQUEST_INTERVAL)
+         }
+@@ -428,7 +428,7 @@
+                     }
+                     put("namespace", 1)
+                 }
+-            }.fetchUsingAsText { GalleryApiParser.parse(this, it) }
++            }.fetchUsingAsText { GalleryApiParser.parse(this, it, skipErrors) }
+         }
+     }
+ 
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/client/parser/GalleryApiParser.kt b/app/src/main/kotlin/com/hippo/ehviewer/client/parser/GalleryApiParser.kt
+--- a/app/src/main/kotlin/com/hippo/ehviewer/client/parser/GalleryApiParser.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/client/parser/GalleryApiParser.kt
+@@ -16,16 +16,34 @@
+ package com.hippo.ehviewer.client.parser
+ 
+ import com.ehviewer.core.model.GalleryInfo
++import com.ehviewer.core.util.logcat
+ import com.ehviewer.core.util.unescapeXml
+ import com.hippo.ehviewer.client.EhUtils.getCategory
++import com.hippo.ehviewer.client.exception.EhException
+ import com.hippo.ehviewer.client.getThumbKey
++import com.hippo.ehviewer.client.json
+ import com.hippo.ehviewer.client.parseAs
+ import kotlinx.serialization.SerialName
+ import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.decodeFromJsonElement
++import logcat.LogPriority
+ 
+ object GalleryApiParser {
+-    fun parse(body: String, galleryInfoList: List<GalleryInfo>) {
+-        body.parseAs<Result>().items.forEach { item ->
++    fun parse(body: String, galleryInfoList: List<GalleryInfo>, skipErrors: Boolean = false) {
++        // Validate the entire response before updating any gallery.
++        val items = body.parseAs<Result>().items.mapNotNull { item ->
++            if ("error" in item) {
++                val error = json.decodeFromJsonElement<ErrorItem>(item)
++                val message = "Gallery ${error.gid}: ${error.error}"
++                if (!skipErrors) throw EhException(message)
++                logcat(LogPriority.WARN) { "Skipping $message" }
++                null
++            } else {
++                json.decodeFromJsonElement<Item>(item)
++            }
++        }
++        items.forEach { item ->
+             val gi = galleryInfoList.find { it.gid == item.gid } ?: return@forEach
+             gi.apply {
+                 title = item.title.unescapeXml()
+@@ -43,7 +61,10 @@
+     }
+ 
+     @Serializable
+-    data class Result(@SerialName("gmetadata") val items: List<Item>)
++    data class Result(@SerialName("gmetadata") val items: List<JsonObject>)
++
++    @Serializable
++    private data class ErrorItem(val gid: Long, val error: String)
+ 
+     @Serializable
+     data class Item(
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ui/settings/DownloadScreen.kt b/app/src/main/kotlin/com/hippo/ehviewer/ui/settings/DownloadScreen.kt
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ui/settings/DownloadScreen.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ui/settings/DownloadScreen.kt
+@@ -74,6 +74,9 @@
+ import com.ramcosta.composedestinations.annotation.Destination
+ import com.ramcosta.composedestinations.annotation.RootGraph
+ import com.ramcosta.composedestinations.navigation.DestinationsNavigator
++import kotlin.concurrent.atomics.AtomicInt
++import kotlin.concurrent.atomics.fetchAndIncrement
++import logcat.LogPriority
+ import moe.tarsin.coroutines.runSuspendCatching
+ import moe.tarsin.snackbar
+ import moe.tarsin.string
+@@ -252,7 +255,7 @@
+                 title = stringResource(id = R.string.settings_download_restore_download_items),
+                 summary = stringResource(id = R.string.settings_download_restore_download_items_summary),
+             ) {
+-                var restoreDirCount = 0
++                val restoreDirCount = AtomicInt(0)
+                 suspend fun getRestoreItem(file: Path): RestoreItem? {
+                     if (!file.isDirectory) return null
+                     return runSuspendCatching {
+@@ -264,14 +267,17 @@
+                             readComicInfo(it)?.run {
+                                 GalleryDetailUrlParser.parse(web)
+                             }
+-                        } ?: return null
++                        } ?: run {
++                            logcat("DownloadRestore", LogPriority.WARN) { "Skipping directory ${file.name}: no readable gallery metadata" }
++                            return null
++                        }
+                         val dirname = file.name
+                         if (DownloadManager.containDownloadInfo(gid)) {
+                             // Restore download dir to avoid redownload
+                             val dbdirname = EhDB.getDownloadDirname(gid)
+                             if (null == dbdirname || dirname != dbdirname) {
+                                 EhDB.putDownloadDirname(gid, dirname)
+-                                restoreDirCount++
++                                restoreDirCount.fetchAndIncrement()
+                             }
+                             return null
+                         }
+@@ -282,20 +288,23 @@
+                 }
+                 runSuspendCatching {
+                     val result = downloadLocation.list().parMapNotNull { getRestoreItem(it) }.also {
+-                        fillGalleryListByApi(it, EhUrl.referer)
+-                    }
+-                    if (result.isEmpty()) {
+-                        launchSnackbar(RESTORE_COUNT_MSG(restoreDirCount))
+-                    } else {
+-                        val count = result.parMap {
+-                            if (it.pages != 0) {
+-                                EhDB.putDownloadDirname(it.gid, it.dirname)
+-                                DownloadManager.restoreDownload(it.galleryInfo, it.dirname)
+-                                SpiderDen(it.galleryInfo, it.dirname).writeComicInfo(false)
+-                            }
+-                        }.size
+-                        launchSnackbar(RESTORE_COUNT_MSG(count + restoreDirCount))
+-                    }
++                        fillGalleryListByApi(it, EhUrl.referer, skipErrors = true)
++                    }
++                    // Persist sequentially: DownloadManager also updates its in-memory map.
++                    val count = result.count {
++                        if (it.pages <= 0) {
++                            logcat("DownloadRestore", LogPriority.WARN) { "Skipping gid=${it.gid}, directory=${it.dirname}: no gallery metadata returned by API" }
++                            false
++                        } else {
++                            EhDB.putDownloadDirname(it.gid, it.dirname)
++                            DownloadManager.restoreDownload(it.galleryInfo, it.dirname)
++                            SpiderDen(it.galleryInfo, it.dirname).writeComicInfo(false)
++                            true
++                        }
++                    }
++                    val updatedDirs = restoreDirCount.load()
++                    logcat("DownloadRestore") { "Restore complete: restored=$count, directoriesUpdated=$updatedDirs, skippedCandidates=${result.size - count}" }
++                    launchSnackbar(RESTORE_COUNT_MSG(count + updatedDirs))
+                 }.onFailure {
+                     logcat(it)
+                     launchSnackbar(restoreFailed)
+diff --git a/app/src/test/kotlin/com/hippo/ehviewer/client/parser/GalleryApiParserTest.kt b/app/src/test/kotlin/com/hippo/ehviewer/client/parser/GalleryApiParserTest.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/kotlin/com/hippo/ehviewer/client/parser/GalleryApiParserTest.kt
+@@ -0,0 +1,124 @@
++package com.hippo.ehviewer.client.parser
++
++import com.ehviewer.core.model.BaseGalleryInfo
++import com.hippo.ehviewer.client.exception.EhException
++import kotlinx.serialization.SerializationException
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertThrows
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class GalleryApiParserTest {
++    @Test
++    fun restoreSkipsUnavailableGalleryAtAnyPosition() {
++        for (position in 0..2) {
++            val first = BaseGalleryInfo(1)
++            val unavailable = BaseGalleryInfo(2147483647)
++            val last = BaseGalleryInfo(2)
++            val items = mutableListOf(gallery(1), gallery(2)).apply { add(position, unavailableGallery) }
++
++            GalleryApiParser.parse(response(*items.toTypedArray()), listOf(first, unavailable, last), skipErrors = true)
++
++            assertEquals(5, first.pages)
++            assertEquals("Test & title", first.title)
++            assertEquals("ZH", first.simpleLanguage)
++            assertEquals(5, last.pages)
++            assertEquals(0, unavailable.pages)
++        }
++    }
++
++    @Test
++    fun allUnavailablePreservesExistingLocalMetadata() {
++        val info = BaseGalleryInfo(2147483647, title = "Local title", pages = 17)
++
++        GalleryApiParser.parse(response(unavailableGallery), listOf(info), skipErrors = true)
++
++        assertEquals("Local title", info.title)
++        assertEquals(17, info.pages)
++    }
++
++    @Test
++    fun allUnavailableLeavesNewCandidatesUnrestored() {
++        val info = BaseGalleryInfo(2147483647)
++
++        GalleryApiParser.parse(response(unavailableGallery), listOf(info), skipErrors = true)
++
++        assertEquals(0, info.pages)
++        assertEquals(null, info.title)
++    }
++
++    @Test
++    fun strictModeReportsApiErrorWithoutPartiallyUpdatingGalleries() {
++        val first = BaseGalleryInfo(1)
++        val last = BaseGalleryInfo(2)
++
++        val error = assertThrows(EhException::class.java) {
++            GalleryApiParser.parse(response(gallery(1), unavailableGallery, gallery(2)), listOf(first, last))
++        }
++
++        assertTrue(error.message.orEmpty().contains("2147483647"))
++        assertTrue(error.message.orEmpty().contains("Gallery not found"))
++        assertEquals(0, first.pages)
++        assertEquals(0, last.pages)
++    }
++
++    @Test
++    fun malformedSuccessStillFailsWithoutPartiallyUpdatingGalleries() {
++        val first = BaseGalleryInfo(1)
++        val last = BaseGalleryInfo(2)
++
++        assertThrows(SerializationException::class.java) {
++            GalleryApiParser.parse(response(gallery(1), """{"gid":2,"title":"Incomplete"}"""), listOf(first, last), skipErrors = true)
++        }
++
++        assertEquals(0, first.pages)
++        assertEquals(0, last.pages)
++    }
++
++    @Test
++    fun malformedErrorIsNotSilentlySkipped() {
++        assertThrows(SerializationException::class.java) {
++            GalleryApiParser.parse(response("""{"error":"Missing gid"}"""), emptyList(), skipErrors = true)
++        }
++    }
++
++    @Test
++    fun emptyResponsePreservesExistingMetadata() {
++        val info = BaseGalleryInfo(1, title = "Local title", pages = 17)
++
++        GalleryApiParser.parse(response(), listOf(info), skipErrors = true)
++
++        assertEquals("Local title", info.title)
++        assertEquals(17, info.pages)
++    }
++
++    @Test
++    fun unrelatedGalleryDoesNotOverwriteRequestedGallery() {
++        val info = BaseGalleryInfo(1, title = "Local title", pages = 17)
++
++        GalleryApiParser.parse(response(gallery(2)), listOf(info))
++
++        assertEquals("Local title", info.title)
++        assertEquals(17, info.pages)
++    }
++
++    private fun response(vararg items: String) = """{"gmetadata":[${items.joinToString(",")}]}"""
++
++    private fun gallery(gid: Long) = """
++        {
++            "gid":$gid,
++            "title":"Test &amp; title",
++            "title_jpn":"",
++            "category":"Manga",
++            "thumb":"https://ehgt.org/test.jpg",
++            "uploader":null,
++            "posted":"1700000000",
++            "filecount":"5",
++            "rating":"4.5",
++            "tags":["language:chinese"],
++            "ignored_field":"Compatible with API extensions"
++        }
++    """.trimIndent()
++
++    private val unavailableGallery = """{"gid":2147483647,"error":"Gallery not found. If you just added this gallery, you may have to wait a short while before it becomes available."}"""
++}

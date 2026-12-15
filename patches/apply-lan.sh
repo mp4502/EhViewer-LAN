@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run from a clean EhViewer submodule to build the LAN preview.
+set -eu
+
+git apply ../patches/0005-fix-download-restore.patch
