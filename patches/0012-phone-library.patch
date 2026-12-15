@@ -1,0 +1,672 @@
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/EhDB.kt b/app/src/main/kotlin/com/hippo/ehviewer/EhDB.kt
+index 3680886..5173b2f 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/EhDB.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/EhDB.kt
+@@ -52,8 +52,12 @@ object EhDB {
+         db.galleryDao().upsert(galleryInfo)
+     }
+ 
++    suspend fun loadGalleryInfo(gid: Long) = db.galleryDao().load(gid)
++
+     suspend fun putRemoteHistoryInfo(galleryInfo: GalleryEntity) = db.historyDao().putRemoteHistory(galleryInfo)
+ 
++    suspend fun putRemoteReading(galleryInfo: GalleryEntity, page: Int) = db.historyDao().putRemoteReading(galleryInfo, page)
++
+     suspend fun getReadProgressOrNull(gid: Long): Int? {
+         ReadProgressQueue.awaitPending()
+         return db.progressDao().getPageOrNull(gid)
+@@ -193,6 +197,12 @@ object EhDB {
+         return dao.contains(gid)
+     }
+ 
++    suspend fun localFavoriteIds() = db.localFavoritesDao().ids().toSet()
++
++    suspend fun localFavoritePage(query: String, time: Long?, gid: Long?, limit: Int) = db.localFavoritesDao().page(query, time, gid, limit)
++
++    suspend fun setLocalFavorite(info: GalleryInfo, favorite: Boolean) = db.localFavoritesDao().setLocalFavorite(info.asEntity(), favorite)
++
+     suspend fun putLocalFavorites(galleryInfo: GalleryInfo) {
+         putGalleryInfo(galleryInfo.asEntity())
+         db.localFavoritesDao().upsert(LocalFavoriteInfo(galleryInfo.gid))
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANCatalog.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANCatalog.kt
+new file mode 100644
+index 0000000..a3145d9
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANCatalog.kt
+@@ -0,0 +1,58 @@
++package com.hippo.ehviewer.lan
++
++import com.ehviewer.core.model.BaseGalleryInfo
++import com.hippo.ehviewer.EhDB
++import com.hippo.ehviewer.client.EhEngine
++import com.hippo.ehviewer.client.data.ListUrlBuilder
++import com.hippo.ehviewer.util.FavouriteStatusRouter
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++
++internal object LANCatalog {
++    private const val PAGE_SIZE = 50
++    private val onlineCursor = Regex("""[0-9]{1,19}(-[0-9]{1,19})?""")
++    private val favoriteCursor = Regex("""([0-9]{1,19})-([0-9]{1,19})""")
++    private val favoriteWrites = Mutex()
++
++    data class Page(val items: List<BaseGalleryInfo>, val next: String?)
++
++    suspend fun browse(query: String, next: String?): Page {
++        require(query.length <= 1024)
++        val builder = ListUrlBuilder(keyword = query.trim())
++        if (next != null) {
++            require(onlineCursor.matches(next))
++            builder.setIndex(next)
++        }
++        val result = EhEngine.getGalleryList(builder.build())
++        return Page(result.galleryInfoList, result.next)
++    }
++
++    suspend fun favorites(query: String, next: String?): Page {
++        require(query.length <= 1024)
++        val cursor = next?.let { requireNotNull(favoriteCursor.matchEntire(it)) }
++        val time = cursor?.groupValues?.get(1)?.toLong()
++        val gid = cursor?.groupValues?.get(2)?.toLong()
++        require(gid == null || gid > 0)
++        val rows = EhDB.localFavoritePage(query.trim(), time, gid, PAGE_SIZE + 1)
++        val more = if (rows.size > PAGE_SIZE) {
++            val last = rows[PAGE_SIZE - 1]
++            "${last.time}-${last.gallery.gid}"
++        } else {
++            null
++        }
++        return Page(rows.take(PAGE_SIZE).map { it.gallery }, more)
++    }
++
++    suspend fun favoriteIds(): Set<Long> = EhDB.localFavoriteIds()
++
++    // Preserve commit order for UI notifications from simultaneous LAN requests.
++    suspend fun setFavorite(info: BaseGalleryInfo, favorite: Boolean, active: suspend () -> Boolean): Boolean? = favoriteWrites.withLock {
++        require(info.gid > 0)
++        if (!active()) return@withLock null
++        val updated = EhDB.setLocalFavorite(info, favorite)
++        if (updated != null && updated.favoriteSlot < 0 && info.favoriteSlot < 0) {
++            FavouriteStatusRouter.notifyStored(updated)
++        }
++        favorite
++    }
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANImagesServer.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANImagesServer.kt
+new file mode 100644
+index 0000000..194b23f
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANImagesServer.kt
+@@ -0,0 +1,103 @@
++package com.hippo.ehviewer.lan
++
++import android.Manifest
++import android.content.pm.PackageManager
++import com.ehviewer.core.database.model.DownloadInfo
++import com.ehviewer.core.files.read
++import com.ehviewer.core.files.write
++import com.ehviewer.core.model.GalleryInfo
++import com.ehviewer.core.util.isAtLeastQ
++import com.hippo.ehviewer.EhApplication.Companion.thumbCache
++import com.hippo.ehviewer.EhDB
++import com.hippo.ehviewer.client.EhUtils
++import com.hippo.ehviewer.client.URL_PREFIX_THUMB_E
++import com.hippo.ehviewer.client.URL_PREFIX_THUMB_EX
++import com.hippo.ehviewer.client.keyToUrl
++import com.hippo.ehviewer.coil.justDownload
++import com.hippo.ehviewer.coil.read
++import com.hippo.ehviewer.image.PathSource
++import com.hippo.ehviewer.ktbuilder.execute
++import com.hippo.ehviewer.ktbuilder.imageRequest
++import com.hippo.ehviewer.spider.SpiderDen
++import com.hippo.ehviewer.spider.SpiderQueen
++import com.hippo.ehviewer.ui.reader.savePageToPictures
++import com.hippo.ehviewer.util.FileUtils
++import io.ktor.http.ContentType
++import io.ktor.http.HttpStatusCode
++import io.ktor.server.application.ApplicationCall
++import io.ktor.server.response.respond
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.sync.Semaphore
++import kotlinx.coroutines.sync.withPermit
++import okio.Path
++import splitties.init.appCtx
++
++private val coverSlots = Semaphore(4)
++private val pageSlots = Semaphore(2)
++
++internal suspend fun ApplicationCall.respondOnlineThumb(info: GalleryInfo, active: suspend () -> Boolean) = coverSlots.withPermit {
++    val key = info.thumbKey?.takeIf { it.isNotBlank() } ?: return@withPermit respond(HttpStatusCode.NotFound)
++    val url = keyToUrl(key)
++    if (!url.startsWith(URL_PREFIX_THUMB_E) && !url.startsWith(URL_PREFIX_THUMB_EX)) {
++        return@withPermit respond(HttpStatusCode.NotFound)
++    }
++    val type = key.substringAfterLast('.').contentType()
++    suspend fun sendCover(file: Path) {
++        if (active()) respondImage(file, type) else respond(HttpStatusCode.ServiceUnavailable)
++    }
++    thumbCache.read(key) { return@withPermit sendCover(data) }
++    with(appCtx) {
++        imageRequest {
++            data(url)
++            diskCacheKey(key)
++            justDownload()
++        }.execute()
++    }
++    thumbCache.read(key) { sendCover(data) } ?: respond(HttpStatusCode.BadGateway)
++}
++
++/** Hold the snapshot and the reader reference until the stream or save has finished. */
++private suspend fun <T> withPhonePage(info: GalleryInfo, index: Int, consume: suspend (PathSource) -> T): T? = pageSlots.withPermit {
++    if (index !in 0 until info.pages) return@withPermit null
++    val download = EhDB.getDownloadInfoSnapshot(info.gid)
++    val local = download?.dirname?.let { SpiderDen(info, it) } ?: SpiderDen(info)
++    val source = try {
++        local.getImageSource(index)
++    } catch (_: IllegalArgumentException) {
++        null // Neither the read cache nor the download directory has the page.
++    }
++    if (source != null) return@withPermit source.use { consume(it) }
++    if (download?.state == DownloadInfo.STATE_FINISH || info.token.isBlank()) return@withPermit null
++
++    val queen = SpiderQueen.obtainSpiderQueen(info, SpiderQueen.MODE_READ)
++    try {
++        queen.awaitImage(index)
++        queen.spiderDen.getImageSource(index).use { consume(it) }
++    } finally {
++        SpiderQueen.releaseSpiderQueen(queen, SpiderQueen.MODE_READ)
++    }
++}
++
++internal suspend fun ApplicationCall.respondOnlinePage(info: GalleryInfo, index: Int, active: suspend () -> Boolean) {
++    withPhonePage(info, index) {
++        if (active()) respondImage(it.source, it.type.contentType()) else respond(HttpStatusCode.ServiceUnavailable)
++    } ?: respond(HttpStatusCode.NotFound)
++}
++
++internal suspend fun saveLanPage(info: GalleryInfo, index: Int, canSave: suspend () -> Boolean): Boolean {
++    if (!isAtLeastQ && appCtx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) return false
++    return withPhonePage(info, index) { page ->
++        val extension = page.type.lowercase()
++        if (extension.contentType() == ContentType.Application.OctetStream) return@withPhonePage false
++        val filename = FileUtils.sanitizeFilename("${EhUtils.getSuitableTitle(info)} - ${index + 1}.$extension")
++        currentCoroutineContext().ensureActive()
++        if (!canSave()) return@withPhonePage false
++        appCtx.savePageToPictures(filename) { destination ->
++            page.source.read {
++                val input = this
++                destination.write { transferFrom(input) > 0 }
++            }
++        } != null
++    } ?: false
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANModels.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANModels.kt
+index edbc5b8..0fb9c59 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANModels.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANModels.kt
+@@ -12,6 +12,7 @@ const val LAN_AUTH_HEADER = "X-Auth-Token"
+ data class LanPing(
+     val name: String = "EhViewerLAN",
+     val version: Int = LAN_PROTOCOL_VERSION,
++    val phoneLibrary: Boolean = false,
+ )
+ 
+ /** One entry of the server's download list. */
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANPhone.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANPhone.kt
+new file mode 100644
+index 0000000..4ce84e3
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANPhone.kt
+@@ -0,0 +1,209 @@
++package com.hippo.ehviewer.lan
++
++import com.ehviewer.core.data.model.asEntity
++import com.ehviewer.core.database.model.DownloadInfo
++import com.ehviewer.core.files.list
++import com.ehviewer.core.model.BaseGalleryInfo
++import com.ehviewer.core.util.logcat
++import com.hippo.ehviewer.EhDB
++import com.hippo.ehviewer.Settings
++import com.hippo.ehviewer.client.EhEngine
++import com.hippo.ehviewer.client.EhUrl
++import com.hippo.ehviewer.download.DownloadManager
++import com.hippo.ehviewer.download.DownloadService
++import com.hippo.ehviewer.download.archiveFile
++import com.hippo.ehviewer.gallery.ReadProgressQueue
++import io.ktor.http.ContentType
++import io.ktor.http.HttpStatusCode
++import io.ktor.server.application.ApplicationCall
++import io.ktor.server.request.header
++import io.ktor.server.request.receiveText
++import io.ktor.server.response.respond
++import io.ktor.server.response.respondText
++import io.ktor.server.routing.Route
++import io.ktor.server.routing.get
++import io.ktor.server.routing.post
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withTimeoutOrNull
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.encodeToString
++import kotlinx.serialization.json.Json
++import splitties.init.appCtx
++
++// Keep account data, gallery tokens, file paths and notes on the phone.
++@Serializable
++private data class PhoneInfo(val gid: Long, val title: String?, val titleJpn: String?, val pages: Int)
++
++@Serializable
++private data class PhoneEntry(val info: PhoneInfo, val state: Int, val archived: Boolean, val favorite: Boolean)
++
++@Serializable
++private data class PhoneList(val items: List<PhoneEntry>, val next: String?)
++
++@Serializable
++private data class PhoneReader(val pages: Int, val progress: Int)
++
++@Serializable
++private data class PhoneAction(val page: Int? = null, val favorite: Boolean? = null)
++
++private val phoneJson = Json { encodeDefaults = true }
++
++private suspend inline fun <reified T> ApplicationCall.reply(value: T) = respondText(phoneJson.encodeToString(value), ContentType.Application.Json)
++
++/** One bounded metadata cache per sharing session. Only phone-fetched metadata enters it. */
++private class PhoneLibrary {
++    private val recent = LinkedHashMap<Long, BaseGalleryInfo>(512, 0.75f, true)
++    private val downloadLock = Mutex()
++
++    private fun remember(items: List<BaseGalleryInfo>) = synchronized(recent) {
++        for (item in items) {
++            // Search results can omit page counts. Keep the resolved detail for an open reader.
++            val known = recent[item.gid]
++            if (known != null && known.token == item.token && known.pages > 0 && item.pages == 0) continue
++            recent[item.gid] = item
++        }
++        while (recent.size > 512) recent.remove(recent.keys.first())
++    }
++
++    suspend fun find(gid: Long): BaseGalleryInfo? = synchronized(recent) { recent[gid] } ?: EhDB.loadGalleryInfo(gid)
++
++    suspend fun list(source: String, query: String, next: String?): PhoneList {
++        val page = when (source) {
++            "online" -> LANCatalog.browse(query, next)
++            "favorites" -> LANCatalog.favorites(query, next)
++            "downloads" -> null
++            else -> throw IllegalArgumentException()
++        }
++        val downloads = EhDB.getDownloadInfoSnapshot().associateBy { it.galleryInfo.gid }
++        val favorites = if (source == "favorites") emptySet() else LANCatalog.favoriteIds()
++        if (page != null) remember(page.items)
++        val items = page?.items ?: downloads.values.map { it.galleryInfo }
++        return PhoneList(
++            items.map {
++                val download = downloads[it.gid]
++                PhoneEntry(
++                    PhoneInfo(it.gid, it.title, it.titleJpn, it.pages),
++                    download?.state ?: DownloadInfo.STATE_INVALID,
++                    download?.archiveFile != null,
++                    source == "favorites" || it.gid in favorites,
++                )
++            },
++            page?.next,
++        )
++    }
++
++    suspend fun reader(info: BaseGalleryInfo): PhoneReader {
++        val resolved = if (info.pages > 0) {
++            info
++        } else {
++            EhEngine.getGalleryDetail(EhUrl.getGalleryDetailUrl(info.gid, info.token)).galleryInfo.also {
++                check(it.gid == info.gid && it.pages > 0)
++                remember(listOf(it))
++            }
++        }
++        return PhoneReader(resolved.pages, EhDB.getReadProgressOrNull(resolved.gid) ?: -1)
++    }
++
++    suspend fun download(info: BaseGalleryInfo, active: suspend () -> Boolean): Boolean = downloadLock.withLock {
++        suspend fun accepted() = when (EhDB.getDownloadInfoSnapshot(info.gid)?.state) {
++            DownloadInfo.STATE_WAIT, DownloadInfo.STATE_DOWNLOAD, DownloadInfo.STATE_FINISH -> true
++            else -> false
++        }
++        if (accepted()) return@withLock true
++        val label = Settings.defaultDownloadLabel?.takeIf { Settings.hasDefaultDownloadLabel && DownloadManager.containLabel(it) }
++        val stored = EhDB.loadGalleryInfo(info.gid)?.also {
++            if (it.token == info.token && it.pages == 0) it.pages = info.pages
++        } ?: info
++        if (!active()) return@withLock false
++        with(appCtx) { DownloadService.startDownload(stored, label) }
++        // Starting the service is asynchronous. Only acknowledge an observable queue entry.
++        withTimeoutOrNull(5_000) {
++            while (!accepted()) delay(100)
++            true
++        } ?: false
++    }
++}
++
++internal fun Route.phoneRoutes(token: String, active: suspend () -> Boolean) {
++    val library = PhoneLibrary()
++
++    suspend fun ApplicationCall.checked(block: suspend () -> Unit) {
++        if (request.header(LAN_AUTH_HEADER) != token) return respond(HttpStatusCode.Unauthorized)
++        if (!active()) return respond(HttpStatusCode.ServiceUnavailable)
++        try {
++            block()
++        } catch (e: CancellationException) {
++            throw e
++        } catch (_: IllegalArgumentException) {
++            if (!response.isCommitted) respond(HttpStatusCode.BadRequest)
++        } catch (e: Exception) {
++            logcat(e)
++            if (!response.isCommitted) respond(HttpStatusCode.BadGateway)
++        }
++    }
++
++    suspend fun ApplicationCall.withGallery(block: suspend (BaseGalleryInfo) -> Unit) = checked {
++        val gid = parameters["gid"]?.toLongOrNull()?.takeIf { it > 0 } ?: return@checked respond(HttpStatusCode.BadRequest)
++        val info = library.find(gid) ?: return@checked respond(HttpStatusCode.Gone)
++        block(info)
++    }
++
++    get("/api/phone/library") {
++        call.checked {
++            val args = call.request.queryParameters
++            val entries = library.list(args["source"].orEmpty(), args["q"].orEmpty(), args["next"])
++            if (active()) call.reply(entries) else call.respond(HttpStatusCode.ServiceUnavailable)
++        }
++    }
++    get("/api/phone/reader/{gid}") {
++        call.withGallery { info ->
++            val reader = library.reader(info)
++            if (active()) call.reply(reader) else call.respond(HttpStatusCode.ServiceUnavailable)
++        }
++    }
++    get("/api/phone/thumb/{gid}") {
++        call.withGallery { info ->
++            val cover = info.gid.findDownloadDir()?.list()?.firstOrNull { it.name.startsWith("thumb.") }
++            if (!active()) return@withGallery call.respond(HttpStatusCode.ServiceUnavailable)
++            if (cover != null) {
++                call.respondImage(cover, cover.name.substringAfterLast('.').contentType())
++            } else {
++                call.respondOnlineThumb(info, active)
++            }
++        }
++    }
++    get("/api/phone/page/{gid}/{index}") {
++        call.withGallery { info ->
++            val index = call.parameters["index"]?.toIntOrNull()
++            if (index == null || index !in 0 until info.pages) return@withGallery call.respond(HttpStatusCode.BadRequest)
++            call.respondOnlinePage(info, index, active)
++        }
++    }
++    post("/api/phone/{gid}/{action}") {
++        call.withGallery { info ->
++            val body = phoneJson.decodeFromString<PhoneAction>(call.receiveText())
++            val page = body.page
++            val action = call.parameters["action"]
++            if (action == "progress" || action == "save") require(page != null && page in 0 until info.pages)
++            if (action == "progress") ReadProgressQueue.awaitPending()
++            currentCoroutineContext().ensureActive()
++            if (!active()) return@withGallery call.respond(HttpStatusCode.ServiceUnavailable)
++            val ok = when (action) {
++                "download" -> library.download(info, active)
++                "favorite" -> LANCatalog.setFavorite(info, requireNotNull(body.favorite), active) == body.favorite
++                "save" -> saveLanPage(info, requireNotNull(page), active)
++                "progress" -> {
++                    EhDB.putRemoteReading(info.asEntity(), requireNotNull(page))
++                    true
++                }
++                else -> return@withGallery call.respond(HttpStatusCode.NotFound)
++            }
++            if (ok) call.reply(mapOf("ok" to true)) else call.respond(HttpStatusCode.Conflict)
++        }
++    }
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANShareServer.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANShareServer.kt
+index 7366b5e..991daf8 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANShareServer.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANShareServer.kt
+@@ -229,8 +229,9 @@ object LANShareServer {
+         routing {
+             get("/api/ping") {
+                 if (!authorized(call, owner)) return@get
+-                call.respondJson(LanPing())
++                call.respondJson(LanPing(phoneLibrary = true))
+             }
++            phoneRoutes(owner.token) { owner.active.get() && canServe(owner) }
+             get("/api/downloads") {
+                 if (!authorized(call, owner)) return@get
+                 // Room returns detached objects from one transaction, without racing the downloader.
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/spider/SpiderQueen.kt b/app/src/main/kotlin/com/hippo/ehviewer/spider/SpiderQueen.kt
+index ed38ff4..9d6324e 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/spider/SpiderQueen.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/spider/SpiderQueen.kt
+@@ -300,6 +300,14 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo, predecessor:
+         mWorkerScope.launch(index, force, orgImg)
+     }
+ 
++    /** Join one page without installing a UI listener or changing the prefetch range. */
++    internal suspend fun awaitImage(index: Int) {
++        awaitReady()
++        require(index in 0 until size)
++        mWorkerScope.pageJob(index, force = false, orgImg = false)?.join()
++        check(getPageState(index) == STATE_FINISHED)
++    }
++
+     fun save(index: Int, file: Path): Boolean {
+         val state = getPageState(index)
+         return if (STATE_FINISHED != state) {
+@@ -540,16 +548,19 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo, predecessor:
+             }
+         }
+ 
++        fun pageJob(index: Int, force: Boolean, orgImg: Boolean): Job? = synchronized(jobs) {
++            if (!force && getPageState(index) == STATE_FINISHED) return null
++            if (!isDownloadMode) doLaunchDownloadJob(index, force, orgImg)
++            jobs[index]
++        }
++
+         fun launch(index: Int, force: Boolean = false, orgImg: Boolean) {
+             check(index in 0 until size)
+-            val state = pageStates[index]
+-            if (!force && state == STATE_FINISHED) return notifyPageReady(index)
+-            if (!isDownloadMode) {
+-                synchronized(jobs) { doLaunchDownloadJob(index, force, orgImg) }
+-            }
++            val requested = pageJob(index, force, orgImg)
++            if (requested == null && getPageState(index) == STATE_FINISHED) return notifyPageReady(index)
+             launch {
+-                jobs[index]?.join()
+-                if (pageStates[index] == STATE_FINISHED) notifyPageReady(index)
++                requested?.join()
++                if (getPageState(index) == STATE_FINISHED) notifyPageReady(index)
+             }
+         }
+ 
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt b/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt
+index 26fb3fd..82a416e 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt
+@@ -918,6 +918,7 @@ private fun RemoteDownloadsPane(
+                 headlineContent = { Text(text = stringResource(R.string.lan_share)) },
+                 supportingContent = {
+                     Column {
++                        Text(text = stringResource(R.string.lan_share_scope))
+                         if (shareEnabled) {
+                             if (shareRunning) {
+                                 SelectionContainer {
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/util/FavouriteStatusRouter.kt b/app/src/main/kotlin/com/hippo/ehviewer/util/FavouriteStatusRouter.kt
+index c35bf5e..fe4f6fb 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/util/FavouriteStatusRouter.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/util/FavouriteStatusRouter.kt
+@@ -38,12 +38,20 @@ object FavouriteStatusRouter {
+         globalFlow.tryEmit(galleryInfo)
+     }
+ 
++    // Transactional changes already committed their slot. Replaying them in the
++    // asynchronous database listener could overwrite a more recent change.
++    private class StoredFavorite(info: GalleryInfo) : GalleryInfo by info
++
++    suspend fun notifyStored(galleryInfo: GalleryInfo) {
++        globalFlow.emit(StoredFavorite(galleryInfo))
++    }
++
+     private val listenerScope = CoroutineScope(Dispatchers.IO)
+ 
+     val globalFlow = MutableSharedFlow<GalleryInfo>(extraBufferCapacity = 1).apply {
+         listenerScope.launch {
+             collect { info ->
+-                EhDB.updateFavoriteSlot(info.gid, info.favoriteSlot)
++                if (info !is StoredFavorite) EhDB.updateFavoriteSlot(info.gid, info.favoriteSlot)
+             }
+         }
+     }
+diff --git a/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/HistoryDao.kt b/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/HistoryDao.kt
+index 89f769d..a6d277e 100644
+--- a/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/HistoryDao.kt
++++ b/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/HistoryDao.kt
+@@ -9,6 +9,7 @@ import androidx.room.Transaction
+ import androidx.room.Upsert
+ import com.ehviewer.core.database.model.GalleryEntity
+ import com.ehviewer.core.database.model.HistoryInfo
++import com.ehviewer.core.database.model.ProgressInfo
+ 
+ @Dao
+ interface HistoryDao {
+@@ -21,6 +22,15 @@ interface HistoryDao {
+         upsert(HistoryInfo(galleryInfo.gid))
+     }
+ 
++    @Upsert
++    suspend fun upsertProgress(progress: ProgressInfo)
++
++    @Transaction
++    suspend fun putRemoteReading(galleryInfo: GalleryEntity, page: Int) {
++        putRemoteHistory(galleryInfo)
++        upsertProgress(ProgressInfo(galleryInfo.gid, page))
++    }
++
+     @Query("SELECT HISTORY.* FROM HISTORY JOIN GALLERIES USING(GID) ORDER BY TIME")
+     suspend fun list(): List<HistoryInfo>
+ 
+diff --git a/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/LocalFavoritesDao.kt b/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/LocalFavoritesDao.kt
+index fd97034..de3733d 100644
+--- a/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/LocalFavoritesDao.kt
++++ b/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/LocalFavoritesDao.kt
+@@ -1,15 +1,24 @@
+ package com.ehviewer.core.database.dao
+ 
+ import androidx.paging.PagingSource
++import androidx.room.ColumnInfo
+ import androidx.room.Dao
++import androidx.room.Embedded
+ import androidx.room.Insert
+ import androidx.room.OnConflictStrategy
+ import androidx.room.Query
++import androidx.room.Transaction
+ import androidx.room.Upsert
+ import com.ehviewer.core.database.model.GalleryEntity
+ import com.ehviewer.core.database.model.LocalFavoriteInfo
++import com.ehviewer.core.model.GalleryInfo
+ import kotlinx.coroutines.flow.Flow
+ 
++data class LocalFavoriteRow(
++    @Embedded val gallery: GalleryEntity,
++    @ColumnInfo(name = "TIME") val time: Long,
++)
++
+ @Dao
+ interface LocalFavoritesDao {
+     @Query("SELECT COUNT(*) FROM LOCAL_FAVORITES")
+@@ -18,6 +27,18 @@ interface LocalFavoritesDao {
+     @Query("SELECT LOCAL_FAVORITES.* FROM LOCAL_FAVORITES JOIN GALLERIES USING(GID) ORDER BY TIME")
+     suspend fun list(): List<LocalFavoriteInfo>
+ 
++    @Query("SELECT GID FROM LOCAL_FAVORITES")
++    suspend fun ids(): List<Long>
++
++    @Query(
++        """SELECT GALLERIES.*, TIME FROM LOCAL_FAVORITES JOIN GALLERIES USING(GID)
++        WHERE (:time IS NULL OR TIME < :time OR (TIME = :time AND GALLERIES.GID < :gid))
++        AND (:query = '' OR instr(lower(TITLE), lower(:query)) > 0 OR instr(lower(TITLE_JPN), lower(:query)) > 0
++            OR CAST(GALLERIES.GID AS TEXT) = :query)
++        ORDER BY TIME DESC, GALLERIES.GID DESC LIMIT :limit""",
++    )
++    suspend fun page(query: String, time: Long?, gid: Long?, limit: Int): List<LocalFavoriteRow>
++
+     @Query("SELECT GALLERIES.* FROM LOCAL_FAVORITES JOIN GALLERIES USING(GID) ORDER BY TIME DESC")
+     fun joinListLazy(): PagingSource<Int, GalleryEntity>
+ 
+@@ -41,4 +62,38 @@ interface LocalFavoritesDao {
+ 
+     @Query("DELETE FROM LOCAL_FAVORITES WHERE GID = :gid")
+     suspend fun deleteByKey(gid: Long)
++
++    @Insert(onConflict = OnConflictStrategy.IGNORE)
++    suspend fun insertGalleryIfAbsent(info: GalleryEntity)
++
++    @Query("UPDATE GALLERIES SET FAVORITE_SLOT = :slot WHERE GID = :gid AND FAVORITE_SLOT < 0")
++    suspend fun updateLocalSlot(gid: Long, slot: Int)
++
++    @Query("SELECT * FROM GALLERIES WHERE GID = :gid")
++    suspend fun gallery(gid: Long): GalleryEntity?
++
++    @Query(
++        """DELETE FROM GALLERIES WHERE GID = :gid AND FAVORITE_SLOT < 0
++        AND NOT EXISTS (SELECT 1 FROM DOWNLOADS WHERE GID = :gid)
++        AND NOT EXISTS (SELECT 1 FROM HISTORY WHERE GID = :gid)
++        AND NOT EXISTS (SELECT 1 FROM PROGRESS WHERE GID = :gid)""",
++    )
++    suspend fun deleteUnusedGallery(gid: Long)
++
++    // Retries must not toggle membership or move an existing favorite to the top.
++    @Transaction
++    suspend fun setLocalFavorite(info: GalleryEntity, favorite: Boolean): GalleryEntity? {
++        val gid = info.gid
++        if (contains(gid) == favorite) return null
++        if (favorite) {
++            insertGalleryIfAbsent(info)
++            upsert(LocalFavoriteInfo(gid))
++        } else {
++            deleteByKey(gid)
++        }
++        updateLocalSlot(gid, if (favorite) GalleryInfo.LOCAL_FAVORITED else GalleryInfo.NOT_FAVORITED)
++        val updated = gallery(gid)
++        if (!favorite) deleteUnusedGallery(gid)
++        return updated
++    }
+ }
+diff --git a/core/i18n/src/commonMain/moko-resources/base/strings.xml b/core/i18n/src/commonMain/moko-resources/base/strings.xml
+index 3a9f500..29d63b9 100644
+--- a/core/i18n/src/commonMain/moko-resources/base/strings.xml
++++ b/core/i18n/src/commonMain/moko-resources/base/strings.xml
+@@ -634,7 +634,8 @@
+     <!-- Tachiyomi Reader End-->
+     <!-- LAN sharing -->
+     <string name="lan_title">LAN sharing</string>
+-    <string name="lan_share">Share downloads over LAN</string>
++    <string name="lan_share">Share galleries over LAN</string>
++    <string name="lan_share_scope">Paired devices can browse using this phone’s account, start downloads, manage local favorites, and save images and reading progress on this phone.</string>
+     <string name="lan_permission_required">Allow nearby devices access to share downloads or connect over the local network. If the prompt no longer appears, allow it in system app settings.</string>
+     <string name="lan_grant_permission">Allow local network access</string>
+     <string name="lan_share_address">Address</string>
+diff --git a/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml b/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
+index ab068e9..11cd826 100644
+--- a/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
++++ b/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
+@@ -616,7 +616,8 @@
+     <!-- Tachiyomi Reader End-->
+     <!-- LAN sharing -->
+     <string name="lan_title">局域网共享</string>
+-    <string name="lan_share">通过局域网共享下载</string>
++    <string name="lan_share">通过局域网共享画册</string>
++    <string name="lan_share_scope">配对设备可以使用本机账号浏览画册，在本机发起下载、管理本地收藏、保存图片和阅读进度。</string>
+     <string name="lan_permission_required">共享下载和连接主设备需要“附近的设备”权限。若授权窗口不再弹出，请在系统应用设置中允许此权限。</string>
+     <string name="lan_grant_permission">允许局域网访问</string>
+     <string name="lan_share_address">地址</string>

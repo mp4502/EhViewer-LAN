@@ -9,3 +9,4 @@ git apply ../patches/0008-reader-job-lifecycle.patch
 git apply ../patches/0009-spider-handoff.patch
 git apply ../patches/0010-save-page-result.patch
 git apply ../patches/0011-android-lan-sharing.patch
+git apply ../patches/0012-phone-library.patch
