@@ -1,0 +1,354 @@
+"""Single-page reader. A gallery owns its manifest and at most three nearby pages."""
+
+from functools import partial
+
+from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtGui import QKeySequence, QPainter, QPixmap
+from PyQt5.QtWidgets import (
+    QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QPushButton,
+    QShortcut, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+)
+
+from lan import parse_pages, parse_reader
+
+
+class PageView(QGraphicsView):
+    turned = pyqtSignal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.setScene(QGraphicsScene(self))
+        self.setRenderHint(QPainter.SmoothPixmapTransform)
+        self.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setFrameShape(QGraphicsView.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.zoom = 1.0
+
+    def display(self, pixmap):
+        self.scene().clear()
+        self.scene().addPixmap(pixmap)
+        self.setSceneRect(0, 0, pixmap.width(), pixmap.height())
+        self.fit()
+
+    def fit(self):
+        self.zoom = 1.0
+        self.fitInView(self.sceneRect(), Qt.KeepAspectRatio)
+
+    def magnify(self, factor):
+        if self.sceneRect().isEmpty():
+            return
+        target = min(8, max(1, self.zoom * factor))
+        self.scale(target / self.zoom, target / self.zoom)
+        self.zoom = target
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not self.sceneRect().isEmpty():
+            self.fit()
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if event.modifiers() & Qt.ControlModifier:
+            self.magnify(1.25 if delta > 0 else 0.8)
+        elif self.zoom > 1:
+            super().wheelEvent(event)
+        elif abs(delta) >= 60:
+            self.turned.emit(-1 if delta > 0 else 1)
+
+
+class Reader(QWidget):
+    closed = pyqtSignal()
+
+    def __init__(self, client):
+        super().__init__(objectName="reader")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.client = client
+        self.gallery = None
+        self.pages = []
+        self.index = 0
+        self.cache = {}
+        self.loading = None
+        self.leaving = False
+        self.busy = False
+        self.sending_progress = False
+        self.latest_page = None
+        self.client.writes_finished.connect(self.writes_finished)
+
+        back = QPushButton("‹  画册")
+        back.clicked.connect(self.leave)
+        self.title = QLabel(textFormat=Qt.PlainText)
+        self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        fit = QPushButton("适应窗口")
+        smaller = QPushButton("−")
+        larger = QPushButton("+")
+        fullscreen = QPushButton("全屏")
+        fullscreen.setToolTip("切换全屏 (F11)")
+        fullscreen.clicked.connect(self.toggle_fullscreen)
+        header = QHBoxLayout()
+        header.addWidget(back)
+        header.addSpacing(8)
+        header.addWidget(self.title, 1)
+        for button in (smaller, fit, larger, fullscreen):
+            header.addWidget(button)
+
+        self.actions = QWidget()
+        actions = QHBoxLayout(self.actions)
+        actions.setContentsMargins(0, 0, 0, 0)
+        self.download = QPushButton()
+        self.favorite = QPushButton()
+        self.save = QPushButton("保存此页到手机")
+        self.download.clicked.connect(lambda: self.submit("download", {}))
+        self.favorite.clicked.connect(lambda: self.submit("favorite", {"favorite": not self.gallery.favorite}))
+        self.save.clicked.connect(lambda: self.submit("save", {"page": self.index}))
+        self.feedback = QLabel(textFormat=Qt.PlainText, objectName="feedback", wordWrap=True)
+        self.progress_retry = QPushButton("重试同步进度")
+        self.progress_retry.clicked.connect(self.sync_progress)
+        for control in (self.download, self.favorite, self.save):
+            actions.addWidget(control)
+        actions.addWidget(self.feedback, 1)
+
+        self.view = PageView()
+        self.view.turned.connect(self.turn)
+        fit.clicked.connect(self.view.fit)
+        smaller.clicked.connect(lambda: self.view.magnify(0.8))
+        larger.clicked.connect(lambda: self.view.magnify(1.25))
+        self.message = QLabel(alignment=Qt.AlignCenter, wordWrap=True, textFormat=Qt.PlainText)
+        self.retry = QPushButton("重试")
+        self.retry.clicked.connect(self.retry_page)
+        info = QWidget()
+        center = QVBoxLayout(info)
+        center.addStretch()
+        center.addWidget(self.message)
+        center.addSpacing(12)
+        center.addWidget(self.retry, 0, Qt.AlignCenter)
+        center.addStretch()
+        self.content = QStackedWidget()
+        self.content.addWidget(info)
+        self.content.addWidget(self.view)
+
+        self.previous = QPushButton("上一页")
+        self.previous.clicked.connect(lambda: self.turn(-1))
+        self.next = QPushButton("下一页")
+        self.next.clicked.connect(lambda: self.turn(1))
+        self.number = QSpinBox(keyboardTracking=False)
+        self.number.setButtonSymbols(QSpinBox.NoButtons)
+        self.number.setAlignment(Qt.AlignCenter)
+        self.number.setFixedWidth(68)
+        self.number.valueChanged.connect(lambda value: self.show_page(value - 1))
+        self.total = QLabel()
+        footer = QHBoxLayout()
+        footer.addStretch()
+        for control in (self.previous, self.number, self.total, self.next):
+            footer.addWidget(control)
+        footer.addStretch()
+        footer.addWidget(self.progress_retry)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.addLayout(header)
+        layout.addWidget(self.actions)
+        layout.addWidget(self.content, 1)
+        layout.addLayout(footer)
+        for key, action in (
+            ("Left", lambda: self.turn(-1)), ("PgUp", lambda: self.turn(-1)),
+            ("Right", lambda: self.turn(1)), ("PgDown", lambda: self.turn(1)),
+            ("F11", self.toggle_fullscreen), ("Escape", self.escape),
+        ):
+            QShortcut(QKeySequence(key), self, activated=action)
+
+    def toggle_fullscreen(self):
+        window = self.window()
+        if window.isFullScreen():
+            window.showNormal()
+        else:
+            window.showFullScreen()
+
+    def escape(self):
+        if self.window().isFullScreen():
+            self.toggle_fullscreen()
+        else:
+            self.leave()
+
+    def leave(self):
+        self.client.cancel_all()
+        self.leaving = True
+        if self.client.writes:
+            self.feedback.setText("正在等待手机确认…")
+        self.setEnabled(False)
+        self.writes_finished()
+
+    def writes_finished(self):
+        if self.leaving and not self.client.writes:
+            self.closed.emit()
+
+    def reset(self):
+        self.client.cancel_all()
+        self.gallery = None
+        self.leaving = False
+        self.busy = False
+        self.sending_progress = False
+        self.latest_page = None
+        self.setEnabled(True)
+        self.progress_retry.hide()
+        self.feedback.clear()
+        self.pages = []
+        self.cache.clear()
+        self.loading = None
+        self.view.scene().clear()
+        self.title.clear()
+
+    def open_gallery(self, gallery):
+        self.reset()
+        self.gallery = gallery
+        self.actions.setVisible(self.client.phone_library)
+        self.title.setText(gallery.title)
+        self.previous.setEnabled(False)
+        self.next.setEnabled(False)
+        self.number.setEnabled(False)
+        self.number.setRange(0, 0)
+        self.total.setText("/ —")
+        self.notice("正在读取页面清单…")
+        self.request_manifest()
+
+    def request_manifest(self):
+        if self.client.phone_library:
+            self.client.get(f"phone/reader/{self.gallery.gid}", self.manifest_ready, parse_reader)
+        else:
+            self.client.get(f"gallery/{self.gallery.gid}/pages", self.manifest_ready, parse_pages)
+
+    def notice(self, text, failed=False):
+        self.message.setText(text)
+        self.retry.setVisible(failed)
+        self.content.setCurrentIndex(0)
+        self.update_actions()
+
+    def manifest_ready(self, result, error):
+        if error:
+            self.notice(error, True)
+            return
+        pages, start = result
+        self.pages = pages
+        self.total.setText(f"/ {len(pages)}")
+        self.number.setEnabled(True)
+        self.number.blockSignals(True)
+        self.number.setRange(1, len(pages))
+        self.number.blockSignals(False)
+        self.show_page(start)
+
+    def update_actions(self):
+        gallery = self.gallery
+        states = {1: "手机已排队", 2: "手机下载中", 3: "手机已下载"}
+        self.download.setText(states.get(gallery.state, "下载到手机"))
+        self.favorite.setText("取消手机收藏" if gallery.favorite else "收藏到手机")
+        self.download.setEnabled(not self.busy and gallery.state not in states)
+        self.favorite.setEnabled(not self.busy)
+        self.save.setEnabled(not self.busy and self.content.currentWidget() is self.view)
+
+    def submit(self, action, payload):
+        if self.busy or self.leaving:
+            return
+        self.busy = True
+        self.update_actions()
+        self.feedback.setText("正在等待手机确认…")
+        self.client.post(self.gallery.gid, action, payload, partial(self.submitted, action, payload))
+
+    def submitted(self, action, payload, _, error):
+        self.busy = False
+        if error:
+            message = error
+        elif action == "favorite":
+            self.gallery.favorite = payload["favorite"]
+            message = "已加入手机本地收藏" if self.gallery.favorite else "已取消手机本地收藏"
+        elif action == "download":
+            self.gallery.state = 1
+            message = "手机已接收下载任务"
+        else:
+            message = f"第 {payload['page'] + 1} 页已保存到手机相册"
+        self.feedback.setStyleSheet("color: #ffb9a4" if error else "")
+        self.feedback.setText(message)
+        self.update_actions()
+
+    def sync_progress(self):
+        if self.sending_progress or self.latest_page is None:
+            return
+        self.sending_progress = True
+        self.progress_retry.hide()
+        page = self.latest_page
+        self.client.post(self.gallery.gid, "progress", {"page": page}, partial(self.progress_done, page))
+
+    def progress_done(self, page, _, error):
+        self.sending_progress = False
+        # Serialize writes and coalesce fast turns, including a jump back to an earlier page.
+        if self.latest_page != page:
+            self.sync_progress()
+        elif error:
+            self.progress_retry.setToolTip(error)
+            self.progress_retry.show()
+
+    def turn(self, delta):
+        self.show_page(self.index + delta)
+
+    def show_page(self, index):
+        if self.leaving or not 0 <= index < len(self.pages):
+            return
+        self.index = index
+        self.number.blockSignals(True)
+        self.number.setValue(index + 1)
+        self.number.blockSignals(False)
+        self.previous.setEnabled(index > 0)
+        self.next.setEnabled(index + 1 < len(self.pages))
+        self.view.scene().clear()
+        for page in list(self.cache):
+            if abs(page - index) > 1:
+                del self.cache[page]
+        # There is only one active fetch, either the visible page or its prefetch.
+        # A jump retires queued decoding work as well as the old HTTP request.
+        if self.loading is not None and self.loading != index:
+            self.client.cancel_all()
+            self.loading = None
+        if index in self.cache:
+            self.display()
+        elif not self.pages[index]:
+            self.notice("这一页尚未下载或文件已丢失，可跳过或重试。", True)
+        else:
+            self.notice("正在载入图片…")
+            self.fetch(index)
+
+    def retry_page(self):
+        if not self.pages:
+            self.notice("正在读取页面清单…")
+            self.request_manifest()
+        else:
+            self.notice("正在重新载入…")
+            # A missing page may have finished downloading since the manifest was read.
+            self.fetch(self.index)
+
+    def fetch(self, index):
+        if index != self.loading and index not in self.cache:
+            self.loading = index
+            prefix = "phone/" if self.client.phone_library else ""
+            self.client.get(f"{prefix}page/{self.gallery.gid}/{index}", partial(self.page_ready, index))
+
+    def page_ready(self, index, image, error):
+        self.loading = None
+        if error:
+            if index == self.index:
+                self.notice(error, True)
+            return
+        self.cache[index] = QPixmap.fromImage(image)
+        if index == self.index:
+            self.display()
+
+    def display(self):
+        self.content.setCurrentWidget(self.view)
+        self.view.display(self.cache[self.index])
+        self.view.setFocus()
+        self.update_actions()
+        if self.client.phone_library:
+            self.latest_page = self.index
+            self.sync_progress()
+        following = self.index + 1
+        if following < len(self.pages) and self.pages[following]:
+            self.fetch(following)
