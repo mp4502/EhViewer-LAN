@@ -1,0 +1,46 @@
+name: Linux reader
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - 'linux/**'
+      - '.github/workflows/linux-dev.yml'
+      - 'fastlane/metadata/android/en-US/images/icon.png'
+      - 'LICENSE'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build and install the Debian package
+        run: |
+          sh linux/build-deb.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ./build/ehviewer-lan_*_all.deb
+
+      - name: Test the installed reader against a simulated phone
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONPATH: /usr/share/ehviewer-lan
+        run: /usr/bin/python3 -B -m unittest discover -v -s linux/tests
+
+      - name: Upload the architecture-independent package
+        if: matrix.runner == 'ubuntu-24.04'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ehviewer-lan-dev
+          path: build/ehviewer-lan_*_all.deb
+          if-no-files-found: error
