@@ -1,0 +1,140 @@
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/download/DownloadManager.kt b/app/src/main/kotlin/com/hippo/ehviewer/download/DownloadManager.kt
+index bb96276..7a9e536 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/download/DownloadManager.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/download/DownloadManager.kt
+@@ -57,6 +57,7 @@ import com.hippo.ehviewer.spider.toSimpleTags
+ import com.hippo.ehviewer.util.AppConfig
+ import com.hippo.ehviewer.util.insertWith
+ import com.hippo.ehviewer.util.runAssertingNotMainThread
++import java.util.concurrent.atomic.AtomicReference
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
+@@ -91,7 +92,8 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
+ 
+     // Store download info wait to start
+     private val mWaitList = ArrayDeque<DownloadInfo>()
+-    private var mDownloadListener: DownloadListener? = null
++    private val downloadListener = AtomicReference<DownloadListener?>(null)
++    private val mDownloadListener get() = downloadListener.get()
+     private var mCurrentTask: DownloadInfo? = null
+     private var mCurrentSpider: SpiderQueen? = null
+ 
+@@ -132,7 +134,11 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
+     }
+ 
+     fun setDownloadListener(listener: DownloadListener?) {
+-        mDownloadListener = listener
++        downloadListener.set(listener)
++    }
++
++    fun clearDownloadListener(listener: DownloadListener) {
++        downloadListener.compareAndSet(listener, null)
+     }
+ 
+     private suspend fun ensureDownload() {
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/download/DownloadService.kt b/app/src/main/kotlin/com/hippo/ehviewer/download/DownloadService.kt
+index f29d4e6..38703f5 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/download/DownloadService.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/download/DownloadService.kt
+@@ -45,8 +45,10 @@ import com.hippo.ehviewer.client.exception.QuotaExceededException
+ import com.hippo.ehviewer.ui.MainActivity
+ import com.hippo.ehviewer.util.FileUtils
+ import com.hippo.ehviewer.util.ReadableTime
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
+ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.async
+ import kotlinx.coroutines.cancel
+@@ -65,6 +67,15 @@ class DownloadService :
+     private val downloadedNotification by lazy { initDownloadedNotification() }
+     private val fatalNotification by lazy { initFatalNotification() }
+     private val channelId by unsafeLazy { "$packageName.download" }
++    private data class Command(val intent: Intent?, val startId: Int)
++    private val commands = Channel<Command>(Channel.UNLIMITED)
++    private lateinit var commandWorker: Job
++    private val listenerLock = Any()
++    private var destroyed = false
++    private var listenerManager: DownloadManager? = null
++
++    @Volatile
++    private var handledStartId = 0
+ 
+     override fun onCreate() {
+         notifyManager.createNotificationChannel(
+@@ -84,15 +95,41 @@ class DownloadService :
+                 throw it
+             }
+         }
+-        launch {
+-            deferredMgr.await().setDownloadListener(this@DownloadService)
++        commandWorker = launch {
++            val manager = deferredMgr.await()
++            val subscribed = synchronized(listenerLock) {
++                if (destroyed) {
++                    false
++                } else {
++                    listenerManager = manager
++                    manager.setDownloadListener(this@DownloadService)
++                    true
++                }
++            }
++            if (!subscribed) return@launch
++            for (command in commands) {
++                try {
++                    handleIntent(command.intent)
++                } catch (e: CancellationException) {
++                    throw e
++                } catch (e: Exception) {
++                    logcat(e)
++                }
++                handledStartId = command.startId
++                checkStopSelf()
++            }
+         }
+     }
+ 
+     override fun onDestroy() {
++        synchronized(listenerLock) {
++            destroyed = true
++            listenerManager?.clearDownloadListener(this)
++        }
++        commands.cancel()
++        commandWorker.cancel()
+         val scope = this
+         launch {
+-            deferredMgr.await().setDownloadListener(null)
+             // Wait for the last notification to be posted
+             delay(DELAY)
+             scope.cancel()
+@@ -100,7 +137,7 @@ class DownloadService :
+     }
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+-        launch { handleIntent(intent) }
++        commands.trySend(Command(intent, startId))
+         return START_STICKY
+     }
+ 
+@@ -121,7 +158,6 @@ class DownloadService :
+             ACTION_STOP_ALL -> deferredMgr.await().stopAllDownload()
+             ACTION_CLEAR -> clear()
+         }
+-        checkStopSelf()
+     }
+ 
+     override fun onBind(intent: Intent) = null
+@@ -345,9 +381,10 @@ class DownloadService :
+     }
+ 
+     private fun checkStopSelf() {
++        val startId = handledStartId
+         launch {
+             if (deferredMgr.await().isIdle) {
+-                stopSelf()
++                stopSelfResult(startId)
+             }
+         }
+     }

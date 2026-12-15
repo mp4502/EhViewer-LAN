@@ -4,3 +4,4 @@ set -eu
 
 git apply ../patches/0005-fix-download-restore.patch
 git apply ../patches/0006-nettle-archive-flags.patch
+git apply ../patches/0007-download-service-lifecycle.patch
