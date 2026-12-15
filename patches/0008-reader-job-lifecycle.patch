@@ -1,0 +1,270 @@
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/gallery/PageLoader.kt b/app/src/main/kotlin/com/hippo/ehviewer/gallery/PageLoader.kt
+index c24ee64..f3faab4 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/gallery/PageLoader.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/gallery/PageLoader.kt
+@@ -7,7 +7,6 @@ import arrow.fx.coroutines.bracketCase
+ import com.ehviewer.core.model.GalleryInfo
+ import com.ehviewer.core.util.isAtLeastO
+ import com.ehviewer.core.util.withNonCancellableContext
+-import com.hippo.ehviewer.EhDB
+ import com.hippo.ehviewer.Settings
+ import com.hippo.ehviewer.image.Image
+ import com.hippo.ehviewer.image.ImageSource
+@@ -15,14 +14,16 @@ import com.hippo.ehviewer.util.FileUtils
+ import com.hippo.ehviewer.util.OSUtils
+ import com.hippo.ehviewer.util.detectAds
+ import com.hippo.ehviewer.util.displayString
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicInteger
+ import java.util.concurrent.locks.ReentrantReadWriteLock
+-import kotlin.concurrent.atomics.AtomicInt
+ import kotlin.concurrent.read
+ import kotlin.concurrent.write
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+-import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.CoroutineStart
+ import kotlinx.coroutines.Job
++import kotlinx.coroutines.currentCoroutineContext
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.update
+ import kotlinx.coroutines.launch
+@@ -32,13 +33,15 @@ import moe.tarsin.coroutines.NamedMutex
+ import moe.tarsin.coroutines.withLock
+ import okio.Path
+ 
+-private val progressScope = CoroutineScope(Dispatchers.IO)
+ private const val MAX_CACHE_SIZE = 512 * 1024 * 1024
+ private const val MIN_CACHE_SIZE = 256 * 1024 * 1024
+ 
+ abstract class PageLoader(val scope: CoroutineScope, val info: GalleryInfo?, startPage: Int, val size: Int, val hasAds: Boolean = false) : AutoCloseable {
++    @Volatile
+     var startPage = startPage.coerceIn(0, size - 1)
+ 
++    private val closed = AtomicBoolean(false)
++
+     private val jobs = mutableIntObjectMapOf<Job>()
+     private val mutex = NamedMutex<Int>()
+     private val semaphore = Semaphore(4)
+@@ -53,12 +56,12 @@ abstract class PageLoader(val scope: CoroutineScope, val info: GalleryInfo?, sta
+         onEntryRemoved = { k, o, n, _ -> if (o.unpin()) n ?: notifyPageWait(k) },
+     )
+ 
+-    private suspend fun atomicallyDecodeAndUpdate(index: Int) {
++    private suspend fun atomicallyDecodeAndUpdate(index: Int, isCurrent: () -> Boolean) {
+         bracketCase(
+             { openSource(index) },
+             { src ->
+                 withNonCancellableContext {
+-                    notifyPageSucceed(index, Image.decode(src, hasAds && detectAds(index, size)))
++                    notifyPageSucceed(index, Image.decode(src, hasAds && detectAds(index, size)), isCurrent = isCurrent)
+                 }
+             },
+             { src, case -> if (case !is ExitCase.Completed) src.close() },
+@@ -72,11 +75,16 @@ abstract class PageLoader(val scope: CoroutineScope, val info: GalleryInfo?, sta
+     private val prefetchPageCount = Settings.preloadImage.value
+ 
+     fun restart() {
+-        lock.write { cache.evictAll() }
+-        pages.forEach(Page::reset)
++        val cancelling = synchronized(jobs) { buildList { jobs.forEach { _, job -> add(job) } } }
++        cancelling.forEach(Job::cancel)
++        lock.write {
++            if (closed.get()) return
++            cache.evictAll()
++            pages.forEach(Page::reset)
++        }
+     }
+ 
+-    private val prevIndex = AtomicInt(-1)
++    private val prevIndex = AtomicInteger(-1)
+ 
+     fun retryPage(index: Int, orgImg: Boolean = false) {
+         notifyPageWait(index)
+@@ -88,11 +96,12 @@ abstract class PageLoader(val scope: CoroutineScope, val info: GalleryInfo?, sta
+ 
+     protected abstract fun onRequest(index: Int, force: Boolean = false, orgImg: Boolean = false)
+ 
+-    fun notifyPageWait(index: Int) {
+-        pages[index].reset()
++    fun notifyPageWait(index: Int, isCurrent: () -> Boolean = { true }) = lock.write {
++        if (!closed.get() && isCurrent()) pages[index].reset()
+     }
+ 
+-    fun notifyPagePercent(index: Int, percent: Float) {
++    fun notifyPagePercent(index: Int, percent: Float, isCurrent: () -> Boolean = { true }) = lock.write {
++        if (closed.get() || !isCurrent()) return@write
+         pages[index].statusFlow.update {
+             when (it) {
+                 is PageStatus.Loading -> it.apply { progress.update { percent } }
+@@ -101,24 +110,39 @@ abstract class PageLoader(val scope: CoroutineScope, val info: GalleryInfo?, sta
+         }
+     }
+ 
+-    fun notifyPageSucceed(index: Int, image: Image, replaceCache: Boolean = true) {
+-        if (replaceCache) lock.write { cache[index] = image }
++    fun notifyPageSucceed(index: Int, image: Image, replaceCache: Boolean = true, isCurrent: () -> Boolean = { true }): Unit = lock.write {
++        if (closed.get() || !isCurrent()) {
++            if (replaceCache) image.unpin()
++            return@write
++        }
++        if (replaceCache) {
++            cache[index] = image
++        } else if (cache[index] !== image) {
++            return@write
++        }
+         pages[index].statusFlow.update { if (image.hasQrCode) PageStatus.Blocked(image) else PageStatus.Ready(image) }
+     }
+ 
+-    fun notifyPageFailed(index: Int, error: String?) {
+-        pages[index].statusFlow.update { PageStatus.Error(error) }
++    fun notifyPageFailed(index: Int, error: String?, isCurrent: () -> Boolean = { true }) = lock.write {
++        if (!closed.get() && isCurrent()) pages[index].statusFlow.update { PageStatus.Error(error) }
+     }
+ 
+     override fun close() {
+-        lock.write { cache.evictAll() }
+-        info?.run {
+-            progressScope.launch {
+-                EhDB.putReadProgress(gid, startPage)
++        val page = startPage
++        val first = lock.write {
++            if (!closed.compareAndSet(false, true)) {
++                false
++            } else {
++                cache.evictAll()
++                true
+             }
+         }
++        if (!first) return
++        info?.let { ReadProgressQueue.enqueue(it.gid, page, onReadProgressSaved()) }
+     }
+ 
++    protected open fun onReadProgressSaved(): ((Long, Int) -> Unit)? = null
++
+     abstract val title: String
+ 
+     protected abstract fun getImageExtension(index: Int): String?
+@@ -128,12 +152,12 @@ abstract class PageLoader(val scope: CoroutineScope, val info: GalleryInfo?, sta
+     }
+ 
+     fun request(index: Int) {
+-        val prefetchRange = if (index >= prevIndex.load()) {
++        val previous = prevIndex.getAndSet(index)
++        val prefetchRange = if (index >= previous) {
+             index + 1..(index + prefetchPageCount).coerceAtMost(size - 1)
+         } else {
+             index - 1 downTo (index - prefetchPageCount).coerceAtLeast(0)
+         }
+-        prevIndex.store(index)
+         val image = lock.read { cache[index] }
+         if (image != null) {
+             notifyPageSucceed(index, image, false)
+@@ -155,30 +179,40 @@ abstract class PageLoader(val scope: CoroutineScope, val info: GalleryInfo?, sta
+     }
+ 
+     fun cancelRequest(index: Int) {
+-        jobs[index]?.cancel()
++        val job = synchronized(jobs) { jobs[index] }
++        job?.cancel()
+     }
+ 
+     abstract fun save(index: Int, file: Path): Boolean
+ 
+-    fun notifySourceReady(index: Int) = synchronized(jobs) {
+-        if (jobs[index]?.isActive != true) {
+-            jobs[index] = scope.launch {
++    fun notifySourceReady(index: Int) {
++        decodeSource(index)
++    }
++
++    protected fun decodeSource(index: Int, isCurrent: () -> Boolean = { true }): Job {
++        val job = synchronized(jobs) {
++            jobs[index]?.takeIf { it.isActive } ?: scope.launch(start = CoroutineStart.LAZY) {
++                val owner = currentCoroutineContext()[Job]
++                val owned = { isCurrent() && synchronized(jobs) { jobs[index] === owner } }
++                val valid = { owner?.isActive == true && owned() }
+                 try {
+                     mutex.withLock(index) {
+                         semaphore.withPermit {
+-                            atomicallyDecodeAndUpdate(index)
++                            if (!closed.get() && valid()) atomicallyDecodeAndUpdate(index, valid)
+                         }
+                     }
+                 } catch (e: Throwable) {
+                     if (e is CancellationException) {
+-                        notifyPageFailed(index, null)
++                        notifyPageFailed(index, null, owned)
+                         throw e
+                     } else {
+-                        notifyPageFailed(index, e.displayString())
++                        notifyPageFailed(index, e.displayString(), owned)
+                     }
+                 }
+-            }
++            }.also { jobs[index] = it }
+         }
++        job.start()
++        return job
+     }
+ 
+     abstract fun openSource(index: Int): ImageSource
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/gallery/ReadProgressQueue.kt b/app/src/main/kotlin/com/hippo/ehviewer/gallery/ReadProgressQueue.kt
+new file mode 100644
+index 0000000..a67e133
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/gallery/ReadProgressQueue.kt
+@@ -0,0 +1,53 @@
++package com.hippo.ehviewer.gallery
++
++import com.ehviewer.core.util.logcat
++import com.hippo.ehviewer.EhDB
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.channels.Channel
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.launch
++
++/** Preserve close order without letting a slow remote request delay local persistence. */
++internal object ReadProgressQueue {
++    private sealed interface Entry
++    private data class Update(val gid: Long, val page: Int, val onSaved: ((Long, Int) -> Unit)?) : Entry
++    private data class Barrier(val completed: CompletableDeferred<Unit>) : Entry
++
++    private val updates = Channel<Entry>(Channel.UNLIMITED)
++
++    init {
++        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
++            for (update in updates) {
++                if (update is Barrier) {
++                    update.completed.complete(Unit)
++                    continue
++                }
++                update as Update
++                try {
++                    EhDB.putReadProgress(update.gid, update.page)
++                    update.onSaved?.invoke(update.gid, update.page)
++                } catch (e: CancellationException) {
++                    currentCoroutineContext().ensureActive()
++                    logcat(e)
++                } catch (e: Exception) {
++                    logcat(e)
++                }
++            }
++        }
++    }
++
++    fun enqueue(gid: Long, page: Int, onSaved: ((Long, Int) -> Unit)?) {
++        updates.trySend(Update(gid, page, onSaved))
++    }
++
++    suspend fun awaitPending() {
++        val completed = CompletableDeferred<Unit>()
++        updates.send(Barrier(completed))
++        completed.await()
++    }
++}
