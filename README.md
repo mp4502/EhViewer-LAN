@@ -1,24 +1,52 @@
-FooIbar/EhViewer的分叉。
+# EhViewer LAN
 
-变更：
+在 Linux 桌面上浏览和阅读画册，用 Android 手机管理下载、本地收藏、图片保存和阅读进度。手机保留站点登录状态，Linux 端只需输入手机显示的地址和配对令牌。
 
-- 恢复内置 Hosts 和域前置(https://github.com/FooIbar/EhViewer/issues/12#issuecomment-1713695222)
+## 下载安装包
 
-## 下载
+在 [GitHub Releases](https://github.com/mp4502/EhViewer-LAN/releases) 下载同一版本的 Android 和 Linux 安装包。大多数 64 位安卓手机选择第一项。
 
-请前往 [Releases](//github.com/UjuiUjuMandan/EhViewer/releases) 下载与上游同步发布的 APK ， 或者去 [Actions](//github.com/UjuiUjuMandan/EhViewer/actions/workflows/ci.yml) 下载最新 CI 版本。
+| 设备 | 0.2.0 预览版安装包 |
+| --- | --- |
+| Android 8.0 及以上，ARM64 手机 | `EhViewer-LAN-0.2.0-arm64-v8a-debug.apk` |
+| Android 8.0 及以上，x86-64 设备或模拟器 | `EhViewer-LAN-0.2.0-x86_64-debug.apk` |
+| Debian / Ubuntu，ARM64 或 x86-64 | `ehviewer-lan_0.2.0_all.deb` |
 
-| 变种          | 最低 Android 版本 | 备注                      |
-|-------------|---------------|-------------------------|
-| Default     | 8.0           | 动画 WebP 支持需要 Android 9+ |
-| Marshmallow | 6.0*          | 有限支持，无保证                |
+Android 预览版使用调试签名，包名为 `moe.tarsin.ehviewer.debug`。它有独立的应用数据。安装后请在这个版本中配置站点、登录状态和下载目录。
 
-*运行 Android 6 的设备需安装 [ISRG Root X1](https://letsencrypt.org/certs/isrgrootx1.pem) 证书
+在 Linux 安装包所在目录运行以下命令。APT 会安装当前架构的 Python 3、Qt 5 和图片解码依赖。
 
-## 缺陷和功能请求
+```sh
+sudo apt install ./ehviewer-lan_0.2.0_all.deb
+ehviewer-lan
+```
 
-本分叉仅维护直连功能。
+## 配对和阅读
 
-- 如果直连功能有问题，请直接提出。
-- 如果其他部分有问题，请使用上游版本复现之后向上游提出。
-- 不接受和直连无关的功能请求。
+共享使用局域网 HTTP，传输内容未经加密。请只在可信网络中开启共享，妥善保管配对令牌。配对设备可以使用手机当前的账号浏览画册，也可以在手机上发起下载、管理本地收藏和保存图片。
+
+1. 两台设备接入同一个局域网。在手机「下载」页点顶部的局域网图标，开启「通过局域网共享画册」，保持应用在前台并解锁。
+2. 在 Linux 窗口输入手机显示的地址和配对令牌。省略端口时使用 `8347`。连接后可在「手机下载」「在线浏览」「手机收藏」中搜索画册，点封面阅读。在线浏览使用手机当前的站点和登录状态。旧版共享端仅显示下载列表。
+3. 在阅读器顶部点「下载到手机」将整本加入手机下载队列，点「收藏到手机」加入手机本地收藏，点「保存此页到手机」把当前页保存到手机相册。阅读器在图片显示成功后向手机同步进度，再次打开会从手机记录的页码继续。
+4. 用左右方向键、Page Up / Page Down 或滚轮翻页。输入页码可跳页。用 Ctrl + 滚轮缩放，放大后拖动图片。F11 切换全屏，Esc 退出全屏或返回列表。
+
+阅读器只在内存中缓存图片，关闭连接后清除令牌。手机退到后台时，在手机上重新打开 EhViewer，再点「重试」或「刷新」。已归档的 CBZ / ZIP 暂不支持逐页阅读。
+
+## 从源码构建
+
+### Linux
+
+在仓库根目录运行 `sh linux/build-deb.sh`，产物在 `build/`。已安装运行依赖时，也可以运行 `python3 linux/main.py`，或进入 `linux/` 后执行 `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests` 验证配对和阅读流程。
+
+### Android
+
+Android 代码以 [EhViewer 上游](https://codeberg.org/EhViewer/EhViewer) 子模块和本仓库的补丁维护。构建 0.2.0 预览版时，请使用包含子模块的干净检出，并准备好 JDK 25、Android SDK / NDK 和 Rust 工具链。
+
+```sh
+git clone --recurse-submodules --branch lan/v0.2.0 https://github.com/mp4502/EhViewer-LAN.git
+cd EhViewer-LAN/EhViewer
+sh ../patches/apply-lan.sh
+./gradlew :app:assembleDefaultDebug
+```
+
+补丁只需应用一次。APK 位于 `app/build/outputs/apk/default/debug/`。原分叉的 `patches/apply.sh` 也会应用 LAN 补丁，并额外启用[直连相关修改](https://github.com/FooIbar/EhViewer/issues/12#issuecomment-1713695222)、调整超时和应用包名。此预览版使用 `apply-lan.sh`。
