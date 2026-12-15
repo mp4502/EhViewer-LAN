@@ -1,15 +1,16 @@
-"""Single-page reader. A gallery owns its manifest and at most three nearby pages."""
+"""Single-page reader with directional preloading."""
 
 from functools import partial
 
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QKeySequence, QPainter, QPixmap
+from PyQt5.QtGui import QKeySequence, QPainter
 from PyQt5.QtWidgets import (
-    QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QPushButton,
+    QComboBox, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QPushButton,
     QShortcut, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from lan import parse_pages, parse_reader
+from pages import PageBuffer
 
 
 class PageView(QGraphicsView):
@@ -68,8 +69,9 @@ class Reader(QWidget):
         self.gallery = None
         self.pages = []
         self.index = 0
-        self.cache = {}
-        self.loading = None
+        self.direction = 1
+        self.buffer = PageBuffer(client, self.refresh)
+        self.cache = self.buffer.cache
         self.leaving = False
         self.busy = False
         self.sending_progress = False
@@ -138,7 +140,14 @@ class Reader(QWidget):
         self.number.setFixedWidth(68)
         self.number.valueChanged.connect(lambda value: self.show_page(value - 1))
         self.total = QLabel()
+        self.preload = QComboBox()
+        for count in (0, 1, 3, 5):
+            self.preload.addItem(f"预载 {count} 页" if count else "关闭预载", count)
+        self.preload.setCurrentIndex(2)
+        self.preload.setToolTip("沿阅读方向提前载入，图片只缓存在内存中。")
+        self.preload.currentIndexChanged.connect(self.refresh)
         footer = QHBoxLayout()
+        footer.addWidget(self.preload)
         footer.addStretch()
         for control in (self.previous, self.number, self.total, self.next):
             footer.addWidget(control)
@@ -172,8 +181,8 @@ class Reader(QWidget):
             self.leave()
 
     def leave(self):
-        self.client.cancel_all()
         self.leaving = True
+        self.client.cancel_all()
         if self.client.writes:
             self.feedback.setText("正在等待手机确认…")
         self.setEnabled(False)
@@ -185,6 +194,7 @@ class Reader(QWidget):
 
     def reset(self):
         self.client.cancel_all()
+        self.buffer.reset()
         self.gallery = None
         self.leaving = False
         self.busy = False
@@ -194,8 +204,8 @@ class Reader(QWidget):
         self.progress_retry.hide()
         self.feedback.clear()
         self.pages = []
-        self.cache.clear()
-        self.loading = None
+        self.index = 0
+        self.direction = 1
         self.view.scene().clear()
         self.title.clear()
 
@@ -230,6 +240,7 @@ class Reader(QWidget):
             return
         pages, start = result
         self.pages = pages
+        self.buffer.open(self.gallery.gid, pages)
         self.total.setText(f"/ {len(pages)}")
         self.number.setEnabled(True)
         self.number.blockSignals(True)
@@ -244,7 +255,7 @@ class Reader(QWidget):
         self.favorite.setText("取消手机收藏" if gallery.favorite else "收藏到手机")
         self.download.setEnabled(not self.busy and gallery.state not in states)
         self.favorite.setEnabled(not self.busy)
-        self.save.setEnabled(not self.busy and self.content.currentWidget() is self.view)
+        self.save.setEnabled(not self.busy and self.index in self.cache)
 
     def submit(self, action, payload):
         if self.busy or self.leaving:
@@ -293,62 +304,45 @@ class Reader(QWidget):
     def show_page(self, index):
         if self.leaving or not 0 <= index < len(self.pages):
             return
+        self.set_index(index)
+        self.refresh()
+
+    def set_index(self, index):
+        if index != self.index:
+            self.direction = 1 if index > self.index else -1
         self.index = index
         self.number.blockSignals(True)
         self.number.setValue(index + 1)
         self.number.blockSignals(False)
         self.previous.setEnabled(index > 0)
         self.next.setEnabled(index + 1 < len(self.pages))
-        self.view.scene().clear()
-        for page in list(self.cache):
-            if abs(page - index) > 1:
-                del self.cache[page]
-        # There is only one active fetch, either the visible page or its prefetch.
-        # A jump retires queued decoding work as well as the old HTTP request.
-        if self.loading is not None and self.loading != index:
-            self.client.cancel_all()
-            self.loading = None
-        if index in self.cache:
-            self.display()
-        elif not self.pages[index]:
-            self.notice("这一页尚未下载或文件已丢失，可跳过或重试。", True)
-        else:
-            self.notice("正在载入图片…")
-            self.fetch(index)
 
-    def retry_page(self):
-        if not self.pages:
-            self.notice("正在读取页面清单…")
-            self.request_manifest()
-        else:
-            self.notice("正在重新载入…")
-            # A missing page may have finished downloading since the manifest was read.
-            self.fetch(self.index)
-
-    def fetch(self, index):
-        if index != self.loading and index not in self.cache:
-            self.loading = index
-            prefix = "phone/" if self.client.phone_library else ""
-            self.client.get(f"{prefix}page/{self.gallery.gid}/{index}", partial(self.page_ready, index))
-
-    def page_ready(self, index, image, error):
-        self.loading = None
-        if error:
-            if index == self.index:
-                self.notice(error, True)
+    def refresh(self, _=None):
+        if self.leaving or not self.pages:
             return
-        self.cache[index] = QPixmap.fromImage(image)
-        if index == self.index:
-            self.display()
-
-    def display(self):
-        self.content.setCurrentWidget(self.view)
-        self.view.display(self.cache[self.index])
-        self.view.setFocus()
+        visible = (self.index,)
+        previous = self.buffer.current
+        self.buffer.focus(self.index, visible, self.direction, self.preload.currentData())
+        error = self.buffer.errors.get(self.index)
+        if self.index not in self.cache:
+            self.view.scene().clear()
+            self.notice(error or "正在载入图片…", bool(error))
+            return
+        if previous != self.index or self.content.currentWidget() is not self.view:
+            self.content.setCurrentWidget(self.view)
+            self.view.display(self.cache[self.index])
+            self.view.setFocus()
         self.update_actions()
-        if self.client.phone_library:
+        if self.client.phone_library and self.index in self.cache and self.latest_page != self.index:
             self.latest_page = self.index
             self.sync_progress()
-        following = self.index + 1
-        if following < len(self.pages) and self.pages[following]:
-            self.fetch(following)
+
+    def retry_page(self):
+        if self.leaving:
+            return
+        if not self.pages and self.retry.isVisible():
+            self.notice("正在读取页面清单…")
+            self.request_manifest()
+        elif self.index in self.buffer.errors:
+            self.buffer.retry(self.index)
+            self.refresh()

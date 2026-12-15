@@ -43,13 +43,19 @@ QPushButton#primary:pressed { background: #064c40; }
 QListView { background: transparent; border: 0; outline: 0; }
 QWidget#reader, QGraphicsView { background: #141817; }
 QWidget#reader QLabel { color: #f3f6f5; }
-QWidget#reader QPushButton, QWidget#reader QSpinBox {
+QWidget#reader QPushButton, QWidget#reader QSpinBox, QWidget#reader QComboBox {
     color: #eef3f1; background: #2d3634; border-color: #36423f;
 }
 QWidget#reader QPushButton:hover { background: #45534f; }
 QWidget#reader QPushButton:disabled { color: #82918c; background: #202725; }
 QWidget#reader QLabel#feedback { color: #9adac6; font-size: 13px; }
 QWidget#reader QPushButton { padding: 8px 11px; }
+QWidget#reader QComboBox { padding: 8px; border: 1px solid #45534f; border-radius: 8px; }
+QWidget#reader QComboBox:hover { border-color: #9adac6; }
+QWidget#reader QComboBox QAbstractItemView {
+    background: #2d3634; color: #eef3f1; selection-background-color: #096e5b;
+    selection-color: white; outline: 0; padding: 4px;
+}
 QPushButton:disabled { color: #738580; background: #e8eeeb; }
 """
 
@@ -217,6 +223,7 @@ class Window(QStackedWidget):
             self.reader.leave()
             return
         self.client.disconnect_phone()
+        self.reader.reset()
         self.client.pool.waitForDone()
         super().closeEvent(event)
 

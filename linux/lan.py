@@ -168,6 +168,15 @@ class Client(QObject):
             if request.reply is not None:
                 request.reply.deleteLater()
 
+    def cancel(self, request):
+        """Retire one GET before Qt can deliver its HTTP or decode result."""
+        if request in self.pending:
+            self.pending.remove(request)
+            if request.reply is not None:
+                request.reply.deleteLater()
+            if not self.pending:
+                self.pool.clear()
+
     def disconnect_phone(self):
         self.pending.update(self.writes)
         self.writes.clear()
@@ -187,7 +196,7 @@ class Client(QObject):
                 self.writes_finished.emit()
 
     def get(self, path, callback, parser=None, thumbnail=False):
-        self._send(path, callback, parser, thumbnail)
+        return self._send(path, callback, parser, thumbnail)
 
     def post(self, gid, action, payload, callback):
         self._send(f"phone/{gid}/{action}", callback, parse_result, False, payload)
@@ -257,3 +266,4 @@ class Client(QObject):
 
         reply.readyRead.connect(check_size)
         reply.finished.connect(finished)
+        return request
