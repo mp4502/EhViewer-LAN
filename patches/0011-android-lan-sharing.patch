@@ -1,0 +1,2261 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 1cec50b..37e1a71 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -236,6 +236,8 @@ dependencies {
+     implementation(libs.telephoto.zoomable)
+ 
+     implementation(libs.ktor.client.okhttp)
++    implementation(libs.ktor.server.core)
++    implementation(libs.ktor.server.cio)
+ 
+     implementation(libs.bundles.kotlinx.serialization)
+ 
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index fef0c43..529501a 100755
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -12,6 +12,7 @@
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+     <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
++    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+     <uses-permission
+@@ -149,4 +150,4 @@
+         </provider>
+     </application>
+ 
+-</manifest>
+\ No newline at end of file
++</manifest>
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/EhApplication.kt b/app/src/main/kotlin/com/hippo/ehviewer/EhApplication.kt
+index 56a5f76..5c437f5 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/EhApplication.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/EhApplication.kt
+@@ -66,6 +66,7 @@ import com.hippo.ehviewer.ktor.Cronet
+ import com.hippo.ehviewer.ktor.configureClient
+ import com.hippo.ehviewer.ktor.configureCommon
+ import com.hippo.ehviewer.ktor.isCronetAvailable
++import com.hippo.ehviewer.lan.LANShareServer
+ import com.hippo.ehviewer.ui.keepNoMediaFileStatus
+ import com.hippo.ehviewer.ui.screen.detailCache
+ import com.hippo.ehviewer.ui.tools.dataStateFlow
+@@ -133,6 +134,7 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
+                 initialized = true
+                 DownloadManager.readMetadataFromLocal()
+             }
++            LANShareServer.init()
+             launch {
+                 FileUtils.cleanupDirectory(AppConfig.externalCrashDir)
+                 FileUtils.cleanupDirectory(AppConfig.externalParseErrorDir)
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/EhDB.kt b/app/src/main/kotlin/com/hippo/ehviewer/EhDB.kt
+index 122ec85..3680886 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/EhDB.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/EhDB.kt
+@@ -38,6 +38,7 @@ import com.ehviewer.core.files.delete
+ import com.ehviewer.core.files.sendTo
+ import com.ehviewer.core.model.GalleryInfo
+ import com.hippo.ehviewer.download.DownloadManager
++import com.hippo.ehviewer.gallery.ReadProgressQueue
+ import kotlinx.coroutines.flow.Flow
+ import okio.Path
+ 
+@@ -51,6 +52,20 @@ object EhDB {
+         db.galleryDao().upsert(galleryInfo)
+     }
+ 
++    suspend fun putRemoteHistoryInfo(galleryInfo: GalleryEntity) = db.historyDao().putRemoteHistory(galleryInfo)
++
++    suspend fun getReadProgressOrNull(gid: Long): Int? {
++        ReadProgressQueue.awaitPending()
++        return db.progressDao().getPageOrNull(gid)
++    }
++
++    suspend fun getDownloadedReadProgress(gid: Long): Int? {
++        ReadProgressQueue.awaitPending()
++        return db.progressDao().getDownloadedPage(gid)
++    }
++
++    suspend fun putDownloadedReadProgress(gid: Long, page: Int) = db.progressDao().putDownloadedPage(gid, page)
++
+     private suspend fun deleteGalleryInfo(galleryInfo: GalleryEntity) {
+         runCatching { db.galleryDao().delete(galleryInfo) }
+     }
+@@ -70,6 +85,9 @@ object EhDB {
+         }
+     }
+ 
++    suspend fun getDownloadInfoSnapshot() = db.downloadsDao().joinList()
++    suspend fun getDownloadInfoSnapshot(gid: Long) = db.downloadsDao().join(gid)
++
+     suspend fun updateDownloadInfo(downloadInfo: Collection<DownloadInfo>) {
+         val dao = db.downloadsDao()
+         dao.update(downloadInfo.map(DownloadInfo::downloadInfo))
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/AppLockState.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/AppLockState.kt
+new file mode 100644
+index 0000000..7eb05ca
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/AppLockState.kt
+@@ -0,0 +1,25 @@
++package com.hippo.ehviewer.lan
++
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.flow.update
++
++data class AppLockSnapshot(val resumed: Boolean = false, val locked: Boolean? = null, val generation: Long = 0) {
++    val canShare: Boolean get() = resumed && locked == false
++}
++
++/** Lifecycle and authentication callbacks publish synchronously; unknown means no sharing. */
++object AppLockState {
++    private val mutableSnapshot = MutableStateFlow(AppLockSnapshot())
++    val snapshot = mutableSnapshot.asStateFlow()
++
++    fun onResume() {
++        mutableSnapshot.update { AppLockSnapshot(resumed = true, generation = it.generation + 1) }
++    }
++
++    fun onPause() {
++        mutableSnapshot.update { AppLockSnapshot(generation = it.generation + 1) }
++    }
++
++    fun setLocked(locked: Boolean) = mutableSnapshot.update { if (it.resumed) it.copy(locked = locked) else it }
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANClient.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANClient.kt
+new file mode 100644
+index 0000000..b4db464
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANClient.kt
+@@ -0,0 +1,389 @@
++package com.hippo.ehviewer.lan
++
++import com.ehviewer.core.model.BaseGalleryInfo
++import com.ehviewer.core.util.logcat
++import io.ktor.client.HttpClient
++import io.ktor.client.engine.okhttp.OkHttp
++import io.ktor.client.plugins.HttpTimeout
++import io.ktor.client.request.get
++import io.ktor.client.request.header
++import io.ktor.client.request.post
++import io.ktor.client.request.prepareGet
++import io.ktor.client.request.setBody
++import io.ktor.client.statement.HttpResponse
++import io.ktor.client.statement.bodyAsChannel
++import io.ktor.client.statement.bodyAsText
++import io.ktor.http.HttpStatusCode
++import io.ktor.http.URLBuilder
++import io.ktor.utils.io.readAvailable
++import java.io.ByteArrayOutputStream
++import java.io.FileNotFoundException
++import java.io.IOException
++import java.net.Proxy
++import java.nio.ByteBuffer
++import kotlin.math.min
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.async
++import kotlinx.coroutines.channels.Channel
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.flow.getAndUpdate
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.serialization.encodeToString
++import kotlinx.serialization.json.Json
++
++sealed interface LANConnState {
++    data object Disconnected : LANConnState
++    data object Connecting : LANConnState
++    data object Connected : LANConnState
++    data object Unreachable : LANConnState
++    data object AuthFailed : LANConnState
++    data object PermissionRequired : LANConnState
++}
++
++private class LanAuthException : IOException("Authorization failed")
++private class LanPermissionException : IOException("Local network permission required")
++
++/** One publication contains the connection and the data that belongs to it. */
++@ConsistentCopyVisibility
++data class LANClientSnapshot internal constructor(
++    val state: LANConnState = LANConnState.Disconnected,
++    val remoteList: List<LanDownloadEntry> = emptyList(),
++    internal val session: LANSession? = null,
++    internal val owner: Any? = session,
++) {
++    val remoteGids: Set<Long> = if (state == LANConnState.Connected) remoteList.map { it.info.gid }.toSet() else emptySet()
++
++    fun thumbUrl(gid: Long): String = session?.let {
++        URLBuilder("${it.baseUrl}/api/thumb/$gid").apply { parameters.append("token", it.token) }.buildString()
++    }.orEmpty()
++}
++
++/** A reader keeps this handle so switching servers cannot redirect its pages or progress. */
++class LANSession internal constructor(internal val baseUrl: String, internal val token: String, parent: Job?) {
++    internal val lifetime = SupervisorJob(parent)
++    internal val scope = CoroutineScope(Dispatchers.IO + lifetime)
++    internal val downloadsMutex = Mutex()
++    private val progress = Channel<LanProgress>(Channel.UNLIMITED)
++
++    init {
++        lifetime.invokeOnCompletion { progress.cancel() }
++        scope.launch {
++            for (update in progress) pushProgress(update.gid, update.page)
++        }
++    }
++
++    suspend fun pagesFor(gid: Long) = LANClient.pagesFor(this, gid)
++
++    suspend fun fetchProgress(gid: Long) = LANClient.fetchProgress(this, gid)
++
++    suspend fun pushProgress(gid: Long, page: Int) = LANClient.pushProgress(this, gid, page)
++
++    suspend fun requestDownload(info: BaseGalleryInfo, label: String? = null) = LANClient.requestDownload(this, info, label)
++
++    suspend fun refresh() = LANClient.refreshDownloads(this)
++
++    fun enqueueProgress(gid: Long, page: Int) {
++        progress.trySend(LanProgress(gid, page))
++    }
++
++    suspend fun fetchPage(gid: Long, index: Int, onProgress: (Long, Long) -> Unit) = LANClient.fetchPage(this, gid, index, onProgress)
++}
++
++object LANClient {
++    private const val HEALTH_CHECK_INTERVAL = 5_000L
++    private const val LIST_REFRESH_TICKS = 6
++    private const val INITIAL_BACKOFF = 5_000L
++    private const val MAX_BACKOFF = 60_000L
++
++    private val json = Json { ignoreUnknownKeys = true }
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++
++    internal val http by lazy {
++        HttpClient(OkHttp) {
++            engine { config { proxy(Proxy.NO_PROXY) } }
++            install(HttpTimeout) {
++                connectTimeoutMillis = 5_000
++                socketTimeoutMillis = 30_000
++                requestTimeoutMillis = 120_000
++            }
++        }
++    }
++
++    private val mutableSnapshot = MutableStateFlow(LANClientSnapshot())
++    val snapshot = mutableSnapshot.asStateFlow()
++
++    suspend fun hasStoredConfig(): Boolean = try {
++        val config = LANSettings.snapshot()
++        !config[LANSettings.remoteAddress].isNullOrBlank() && !config[LANSettings.remoteToken].isNullOrBlank()
++    } catch (e: CancellationException) {
++        throw e
++    } catch (e: Exception) {
++        logcat(e)
++        false
++    }
++
++    fun readSession(gid: Long): LANSession? {
++        val current = snapshot.value
++        return current.session.takeIf { gid in current.remoteGids }
++    }
++
++    fun connectedSession(): LANSession? {
++        val current = snapshot.value
++        return current.session.takeIf { current.state == LANConnState.Connected }
++    }
++
++    /** Only the session still owning the snapshot may publish a result. */
++    private inline fun updateConnection(owner: Any, transform: (LANClientSnapshot) -> LANClientSnapshot): Boolean {
++        while (true) {
++            val current = mutableSnapshot.value
++            if (current.owner !== owner) return false
++            if (mutableSnapshot.compareAndSet(current, transform(current))) return true
++        }
++    }
++
++    private inline fun updateSession(s: LANSession, transform: (LANClientSnapshot) -> LANClientSnapshot): Boolean = updateConnection(s, transform)
++
++    private fun finishSession(s: LANSession, state: LANConnState) {
++        updateSession(s) { LANClientSnapshot(state = state) }
++        s.lifetime.cancel()
++    }
++
++    private fun requireCurrent(s: LANSession) {
++        if (snapshot.value.session !== s || !s.lifetime.isActive) throw IOException("Connection changed")
++        if (!LANPermission.isGranted()) {
++            finishSession(s, LANConnState.PermissionRequired)
++            throw LanPermissionException()
++        }
++    }
++
++    suspend fun connect(addressInput: String? = null, tokenInput: String? = null): Boolean {
++        // Claim this attempt before DataStore's first emission can suspend or fail.
++        var owner: Any = Any()
++        var created: LANSession? = null
++        val previous = mutableSnapshot.getAndUpdate { LANClientSnapshot(state = LANConnState.Connecting, owner = owner) }
++        previous.session?.lifetime?.cancel()
++
++        try {
++            val config = LANSettings.snapshot()
++            val address = addressInput?.trim()?.takeIf { it.isNotEmpty() }
++                ?: config[LANSettings.remoteAddress]?.takeIf { it.isNotBlank() }
++            if (address == null) {
++                updateConnection(owner) { LANClientSnapshot() }
++                return false
++            }
++            val token = tokenInput?.trim()?.takeIf { it.isNotEmpty() }
++                ?: config[LANSettings.remoteToken].orEmpty()
++            val url = "http://" + address.removePrefix("http://").removeSuffix("/")
++            val s = LANSession(url, token, scope.coroutineContext[Job])
++            created = s
++            if (!updateConnection(owner) { LANClientSnapshot(state = LANConnState.Connecting, session = s) }) return false
++            owner = s
++            LANSettings.withMutableSnapshot { stored ->
++                if (snapshot.value.session === s) {
++                    stored[LANSettings.remoteAddress] = address
++                    stored[LANSettings.remoteToken] = token
++                }
++            }
++            requireCurrent(s)
++            val list = request(s) {
++                ping(s)
++                api<List<LanDownloadEntry>>(s, "/api/downloads")
++            }
++            if (!updateSession(s) { it.copy(state = LANConnState.Connected, remoteList = list) }) return false
++            // A disconnect during publication cancels lifetime before this child can run.
++            s.scope.launch { watchSession(s) }
++            return snapshot.value.session === s
++        } catch (e: LanPermissionException) {
++            updateConnection(owner) { LANClientSnapshot(state = LANConnState.PermissionRequired) }
++        } catch (e: LanAuthException) {
++            updateConnection(owner) { LANClientSnapshot(state = LANConnState.AuthFailed) }
++        } catch (e: CancellationException) {
++            updateConnection(owner) { LANClientSnapshot() }
++            throw e
++        } catch (e: Exception) {
++            logcat(e)
++            updateConnection(owner) { LANClientSnapshot(state = LANConnState.Unreachable) }
++        } finally {
++            if (snapshot.value.session !== created) created?.lifetime?.cancel()
++        }
++        return false
++    }
++
++    fun disconnect() {
++        val previous = mutableSnapshot.getAndUpdate { LANClientSnapshot() }
++        previous.session?.lifetime?.cancel()
++    }
++
++    suspend fun refresh() {
++        val current = snapshot.value
++        val s = current.session.takeIf { current.state == LANConnState.Connected } ?: return
++        try {
++            refreshDownloads(s)
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            logcat(e)
++        }
++    }
++
++    private suspend fun watchSession(s: LANSession) {
++        var backoff = INITIAL_BACKOFF
++        var ticks = 0L
++        var healthy = true
++        while (s.lifetime.isActive && snapshot.value.session === s) {
++            delay(if (healthy) HEALTH_CHECK_INTERVAL else backoff)
++            try {
++                request(s) { ping(s) }
++                // Other requests can mark the connection unreachable between healthy pings.
++                if (snapshot.value.state != LANConnState.Connected || ++ticks % LIST_REFRESH_TICKS == 0L) {
++                    refreshDownloads(s)
++                } else {
++                    updateSession(s) { it.copy(state = LANConnState.Connected) }
++                }
++                healthy = true
++                backoff = INITIAL_BACKOFF
++            } catch (e: LanAuthException) {
++                return
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                healthy = false
++                backoff = min(backoff * 2, MAX_BACKOFF)
++            }
++        }
++    }
++
++    internal suspend fun refreshDownloads(s: LANSession) = request(s) {
++        s.downloadsMutex.withLock {
++            val list = api<List<LanDownloadEntry>>(s, "/api/downloads")
++            updateSession(s) { it.copy(state = LANConnState.Connected, remoteList = list) }
++        }
++    }
++
++    private fun markUnreachable(s: LANSession) {
++        updateSession(s) { it.copy(state = LANConnState.Unreachable) }
++    }
++
++    private suspend inline fun <T> request(s: LANSession, crossinline block: suspend () -> T): T {
++        requireCurrent(s)
++        val pending = s.scope.async { block() }
++        try {
++            val result = pending.await()
++            requireCurrent(s)
++            return result
++        } catch (e: CancellationException) {
++            currentCoroutineContext().ensureActive()
++            if (!s.lifetime.isActive) throw IOException("Connection changed", e)
++            throw e
++        } catch (e: LanAuthException) {
++            finishSession(s, LANConnState.AuthFailed)
++            throw e
++        } catch (e: Exception) {
++            if (e !is FileNotFoundException) markUnreachable(s)
++            throw e
++        } finally {
++            pending.cancel()
++        }
++    }
++
++    internal suspend fun pagesFor(s: LANSession, gid: Long): List<String?> = request(s) {
++        api<LanPageList>(s, "/api/gallery/$gid/pages").extensions
++    }
++
++    internal suspend fun fetchProgress(s: LANSession, gid: Long): Int = try {
++        request(s) { api<LanProgress>(s, "/api/progress/$gid").page }
++    } catch (e: CancellationException) {
++        throw e
++    } catch (e: Exception) {
++        logcat(e)
++        -1
++    }
++
++    internal suspend fun pushProgress(s: LANSession, gid: Long, page: Int) {
++        try {
++            request(s) {
++                http.post("${s.baseUrl}/api/progress") {
++                    header(LAN_AUTH_HEADER, s.token)
++                    setBody(json.encodeToString(LanProgress(gid, page)))
++                }.requireOk()
++            }
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            logcat(e)
++        }
++    }
++
++    internal suspend fun requestDownload(s: LANSession, info: BaseGalleryInfo, label: String?) {
++        request(s) {
++            http.post("${s.baseUrl}/api/download") {
++                header(LAN_AUTH_HEADER, s.token)
++                setBody(json.encodeToString(LanDownloadRequest(info, label)))
++            }.requireOk()
++        }
++    }
++
++    internal suspend fun fetchPage(s: LANSession, gid: Long, index: Int, onProgress: (Long, Long) -> Unit): ByteBuffer = request(s) {
++        http.prepareGet("${s.baseUrl}/api/page/$gid/$index") {
++            header(LAN_AUTH_HEADER, s.token)
++        }.execute { response ->
++            response.requireOk()
++            val total = response.headers["Content-Length"]?.toLongOrNull() ?: -1L
++            val channel = response.bodyAsChannel()
++            val direct = if (total in 1..Int.MAX_VALUE.toLong()) ByteBuffer.allocateDirect(total.toInt()) else null
++            val out = if (direct == null) ByteArrayOutputStream(1 shl 16) else null
++            val buffer = ByteArray(64 * 1024)
++            var downloaded = 0L
++            while (true) {
++                val read = channel.readAvailable(buffer, 0, buffer.size)
++                if (read == -1) break
++                if (direct != null) {
++                    if (read > direct.remaining()) throw IOException("Page size changed during transfer")
++                    direct.put(buffer, 0, read)
++                } else {
++                    out!!.write(buffer, 0, read)
++                }
++                downloaded += read
++                if (total > 0) onProgress(downloaded, total)
++            }
++            if (total >= 0 && downloaded != total) throw IOException("Incomplete page transfer")
++            direct?.apply { flip() } ?: out!!.toByteArray().let { bytes ->
++                ByteBuffer.allocateDirect(bytes.size).apply {
++                    put(bytes)
++                    flip()
++                }
++            }
++        }
++    }
++
++    private suspend fun ping(s: LANSession) {
++        val ping = api<LanPing>(s, "/api/ping")
++        if (ping.name != "EhViewerLAN" || ping.version != LAN_PROTOCOL_VERSION) throw IOException("Unsupported LAN protocol")
++    }
++
++    private fun HttpResponse.requireOk() {
++        when (status) {
++            HttpStatusCode.OK -> Unit
++            HttpStatusCode.Unauthorized -> throw LanAuthException()
++            HttpStatusCode.NotFound -> throw FileNotFoundException("HTTP ${status.value}")
++            else -> throw IOException("Server error ${status.value}")
++        }
++    }
++
++    private suspend inline fun <reified T> api(s: LANSession, path: String): T {
++        requireCurrent(s)
++        val response = http.get("${s.baseUrl}$path") { header(LAN_AUTH_HEADER, s.token) }
++        response.requireOk()
++        return json.decodeFromString(response.bodyAsText())
++    }
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANImages.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANImages.kt
+new file mode 100644
+index 0000000..e9b3423
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANImages.kt
+@@ -0,0 +1,21 @@
++package com.hippo.ehviewer.lan
++
++import coil3.network.ConnectivityChecker
++import coil3.network.ktor3.KtorNetworkFetcherFactory
++import com.hippo.ehviewer.ktbuilder.imageLoader
++import splitties.init.appCtx
++
++/** Covers use the same direct, cookie-free transport as the LAN API. */
++val lanImageLoader by lazy {
++    appCtx.imageLoader {
++        components {
++            add(
++                KtorNetworkFetcherFactory(
++                    httpClient = { LANClient.http },
++                    connectivityChecker = { ConnectivityChecker.ONLINE },
++                ),
++            )
++        }
++        diskCache(null)
++    }
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANModels.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANModels.kt
+new file mode 100644
+index 0000000..edbc5b8
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANModels.kt
+@@ -0,0 +1,44 @@
++package com.hippo.ehviewer.lan
++
++import com.ehviewer.core.model.BaseGalleryInfo
++import kotlinx.serialization.Serializable
++
++/** Bump on breaking protocol changes. */
++const val LAN_PROTOCOL_VERSION = 1
++
++const val LAN_AUTH_HEADER = "X-Auth-Token"
++
++@Serializable
++data class LanPing(
++    val name: String = "EhViewerLAN",
++    val version: Int = LAN_PROTOCOL_VERSION,
++)
++
++/** One entry of the server's download list. */
++@Serializable
++data class LanDownloadEntry(
++    val info: BaseGalleryInfo,
++    val state: Int,
++    val dirname: String? = null,
++    /** True when the download dir only holds a cbz archive (no loose pages). */
++    val archived: Boolean = false,
++)
++
++/** Page availability of a gallery: extensions by index, null = page not present. */
++@Serializable
++data class LanPageList(
++    val extensions: List<String?>,
++)
++
++@Serializable
++data class LanProgress(
++    val gid: Long,
++    val page: Int,
++)
++
++/** Ask the server to enqueue a download (same entry point as its own download button). */
++@Serializable
++data class LanDownloadRequest(
++    val info: BaseGalleryInfo,
++    val label: String? = null,
++)
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANPairing.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANPairing.kt
+new file mode 100644
+index 0000000..e6fc74f
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANPairing.kt
+@@ -0,0 +1,6 @@
++package com.hippo.ehviewer.lan
++
++/** Tokens are also sent as HTTP header values; keep them portable across both transports. */
++fun normalizePairingToken(input: String): String? = input.trim().takeIf { token ->
++    token.isNotEmpty() && token.length <= 128 && token.all { it in '!'..'~' }
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANPermission.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANPermission.kt
+new file mode 100644
+index 0000000..412d727
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANPermission.kt
+@@ -0,0 +1,13 @@
++package com.hippo.ehviewer.lan
++
++import android.Manifest
++import android.content.pm.PackageManager
++import android.os.Build
++import androidx.core.content.ContextCompat
++import splitties.init.appCtx
++
++/** Android 17 enforces this for both outgoing connections and incoming LAN traffic. */
++object LANPermission {
++    fun isGranted(): Boolean = Build.VERSION.SDK_INT < 37 ||
++        ContextCompat.checkSelfPermission(appCtx, Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANSettings.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANSettings.kt
+new file mode 100644
+index 0000000..63af0f2
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANSettings.kt
+@@ -0,0 +1,25 @@
++package com.hippo.ehviewer.lan
++
++import com.ehviewer.core.preferences.DataStorePreferences
++
++object LANSettings : DataStorePreferences("lan_share") {
++    /** User intent: share downloaded galleries on this device. The server only runs while
++     *  this is on AND the app is foreground AND the app is not locked. */
++    val shareEnabled = boolPref("share_enabled", false)
++
++    /** User-configurable pairing token, generated on first share when absent. */
++    val shareToken = stringOrNullPref("share_token")
++
++    val sharePort = intPref("share_port", 8347)
++
++    /** Last used server address ("host:port") on the client side. */
++    val remoteAddress = stringOrNullPref("remote_address")
++
++    /** Last used pairing token on the client side. */
++    val remoteToken = stringOrNullPref("remote_token")
++
++    suspend fun setShareToken(input: String) {
++        val token = requireNotNull(normalizePairingToken(input))
++        withMutableSnapshot { it[shareToken] = token }
++    }
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/LANShareServer.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANShareServer.kt
+new file mode 100644
+index 0000000..7366b5e
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/LANShareServer.kt
+@@ -0,0 +1,370 @@
++package com.hippo.ehviewer.lan
++
++import android.os.ParcelFileDescriptor
++import com.ehviewer.core.files.isDirectory
++import com.ehviewer.core.files.list
++import com.ehviewer.core.files.openFileDescriptor
++import com.ehviewer.core.util.logcat
++import com.hippo.ehviewer.EhDB
++import com.hippo.ehviewer.download.DownloadManager
++import com.hippo.ehviewer.download.DownloadService
++import com.hippo.ehviewer.download.archiveFile
++import com.hippo.ehviewer.download.downloadLocation
++import com.hippo.ehviewer.spider.SpiderDen
++import io.ktor.http.ContentType
++import io.ktor.http.HttpStatusCode
++import io.ktor.server.application.Application
++import io.ktor.server.application.ApplicationCall
++import io.ktor.server.cio.CIO
++import io.ktor.server.engine.EmbeddedServer
++import io.ktor.server.engine.embeddedServer
++import io.ktor.server.request.header
++import io.ktor.server.request.receiveText
++import io.ktor.server.response.respond
++import io.ktor.server.response.respondOutputStream
++import io.ktor.server.response.respondText
++import io.ktor.server.routing.get
++import io.ktor.server.routing.post
++import io.ktor.server.routing.routing
++import java.io.IOException
++import java.net.BindException
++import java.net.NetworkInterface
++import java.security.SecureRandom
++import java.util.concurrent.atomic.AtomicBoolean
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.CoroutineExceptionHandler
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.async
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.flow.collectLatest
++import kotlinx.coroutines.flow.combine
++import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.isActive
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.selects.select
++import kotlinx.coroutines.withContext
++import kotlinx.serialization.encodeToString
++import kotlinx.serialization.json.Json
++import okio.Path
++import splitties.init.appCtx
++
++/**
++ * Serves the phone's library to a paired device on the LAN.
++ *
++ * Runs only while: user enabled sharing AND the app process is foreground AND the app is not
++ * locked. While sharing is active the UI keeps the screen on (see MainActivity), which is the
++ * only thing keeping the process serving under the foreground rule.
++ */
++object LANShareServer {
++    private const val GRACE_PERIOD = 500L
++    private const val STOP_TIMEOUT = 2000L
++    private const val RETRY_DELAY = 5_000L
++
++    private val json = Json {
++        ignoreUnknownKeys = true
++        encodeDefaults = true
++    }
++
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++    private val initialized = AtomicBoolean(false)
++
++    private data class ShareTarget(val enabled: Boolean, val token: String?, val port: Int, val generation: Long)
++
++    private class ShareSession(val token: String, val port: Int, val generation: Long, parent: Job?) {
++        val active = AtomicBoolean(false)
++        val failure = CompletableDeferred<Throwable>()
++        val lifetime = SupervisorJob(parent)
++        val scope = CoroutineScope(Dispatchers.IO + lifetime + CoroutineExceptionHandler { _, cause -> failure.complete(cause) })
++        var server: EmbeddedServer<*, *>? = null
++    }
++
++    // Only the collectLatest owner and its joined cleanup access this handle.
++    private var session: ShareSession? = null
++
++    /** True only after startup succeeds and this foreground session accepts requests. */
++    private val running = MutableStateFlow(false)
++    val isRunning = running.asStateFlow()
++
++    /** Last start failure reason, cleared on the next successful start. */
++    private val error = MutableStateFlow<String?>(null)
++    val lastError = error.asStateFlow()
++
++    private suspend fun token(): String {
++        var result = ""
++        LANSettings.withMutableSnapshot { stored ->
++            result = stored[LANSettings.shareToken] ?: ByteArray(16).let { bytes ->
++                SecureRandom().nextBytes(bytes)
++                bytes.joinToString("") { "%02x".format(it) }
++            }
++            stored[LANSettings.shareToken] = result
++        }
++        return result
++    }
++
++    fun init() {
++        if (!initialized.compareAndSet(false, true)) return
++        scope.launch {
++            combine(
++                LANSettings.data,
++                AppLockState.snapshot,
++            ) { config, lock ->
++                ShareTarget(config[LANSettings.shareEnabled] && lock.canShare, config[LANSettings.shareToken], config[LANSettings.sharePort], lock.generation)
++            }.distinctUntilChanged()
++                .collectLatest { target ->
++                    try {
++                        while (currentCoroutineContext().isActive) {
++                            if (!stop()) {
++                                delay(RETRY_DELAY)
++                                continue
++                            }
++                            if (!target.enabled) return@collectLatest
++                            try {
++                                if (canServe()) {
++                                    if (target.token == null) {
++                                        // The committed token produces the next target; never start with an unobserved config.
++                                        token()
++                                        return@collectLatest
++                                    }
++                                    val owner = ShareSession(target.token, target.port, target.generation, scope.coroutineContext[Job])
++                                    session = owner
++                                    val candidate = owner.scope.embeddedServer(CIO, host = "0.0.0.0", port = owner.port) { module(owner) }
++                                    owner.server = candidate
++                                    serve(owner, candidate)
++                                }
++                            } catch (e: CancellationException) {
++                                throw e
++                            } catch (e: Exception) {
++                                logcat(e)
++                                error.value = if (e is BindException) "Port ${target.port} in use" else e.message ?: e.toString()
++                            } finally {
++                                withContext(NonCancellable) { stop() }
++                            }
++                            delay(RETRY_DELAY)
++                        }
++                    } finally {
++                        withContext(NonCancellable) { stop() }
++                    }
++                }
++        }
++    }
++
++    private fun engineFailure(cause: Throwable): Throwable {
++        val bind = generateSequence(cause) { it.cause }.firstOrNull { it is BindException }
++        return bind ?: if (cause is CancellationException) IOException("LAN server stopped unexpectedly", cause) else cause
++    }
++
++    private suspend fun serve(owner: ShareSession, candidate: EmbeddedServer<*, *>) {
++        // The engine is a child of its own supervisor, never of the lifecycle collector.
++        val starting = owner.scope.async { candidate.startSuspend(wait = false) }
++        try {
++            try {
++                select<Unit> {
++                    starting.onAwait { }
++                    owner.failure.onAwait { throw engineFailure(it) }
++                }
++            } catch (e: CancellationException) {
++                currentCoroutineContext().ensureActive()
++                throw engineFailure(e)
++            }
++            if (!canServe(owner)) return
++            owner.active.set(true)
++            error.value = null
++            running.value = true
++            throw engineFailure(owner.failure.await())
++        } finally {
++            starting.cancel()
++        }
++    }
++
++    private suspend fun canServe(owner: ShareSession? = null): Boolean {
++        val permitted = LANPermission.isGranted()
++        val config = LANSettings.snapshot()
++        val lock = AppLockState.snapshot.value
++        return permitted && config[LANSettings.shareEnabled] && lock.canShare &&
++            (owner == null || owner.generation == lock.generation && owner.token == config[LANSettings.shareToken] && owner.port == config[LANSettings.sharePort])
++    }
++
++    private suspend fun stop(): Boolean {
++        val owner = session ?: return true
++        owner.active.set(false)
++        running.value = false
++        return try {
++            owner.server?.stopSuspend(GRACE_PERIOD, STOP_TIMEOUT)
++            owner.lifetime.cancel()
++            session = null
++            true
++        } catch (e: Exception) {
++            currentCoroutineContext().ensureActive()
++            owner.lifetime.cancel()
++            logcat(e)
++            error.value = e.message ?: e.toString()
++            false
++        }
++    }
++
++    /** IPv4 addresses of this device, for display in the share UI. */
++    fun localAddresses(): List<String> = runCatching {
++        NetworkInterface.getNetworkInterfaces().asSequence()
++            .filter { it.isUp && !it.isLoopback }
++            .flatMap { it.inetAddresses.asSequence() }
++            .filter { it.address.size == 4 && !it.isLoopbackAddress }
++            .map { it.hostAddress!! }
++            .toList()
++    }.getOrDefault(emptyList())
++
++    private suspend inline fun <reified T> ApplicationCall.respondJson(value: T) {
++        respondText(json.encodeToString(value), ContentType.Application.Json)
++    }
++
++    private fun Application.module(owner: ShareSession) {
++        routing {
++            get("/api/ping") {
++                if (!authorized(call, owner)) return@get
++                call.respondJson(LanPing())
++            }
++            get("/api/downloads") {
++                if (!authorized(call, owner)) return@get
++                // Room returns detached objects from one transaction, without racing the downloader.
++                val snapshot = EhDB.getDownloadInfoSnapshot()
++                val entries = snapshot.map { info ->
++                    LanDownloadEntry(
++                        info = info.galleryInfo,
++                        state = info.state,
++                        dirname = info.dirname,
++                        archived = info.archiveFile != null,
++                    )
++                }
++                call.respondJson(entries)
++            }
++            // Cover URLs include the pairing token as a query parameter.
++            get("/api/thumb/{gid}") {
++                if (!authorized(call, owner)) return@get
++                val gid = call.parameters["gid"]?.toLongOrNull()
++                    ?: return@get call.respond(HttpStatusCode.BadRequest)
++                val file = gid.findDownloadDir()?.list()?.firstOrNull { it.name.startsWith("thumb.") }
++                if (file == null) {
++                    call.respond(HttpStatusCode.NotFound)
++                } else {
++                    call.respondImage(file, file.contentType())
++                }
++            }
++            get("/api/gallery/{gid}/pages") {
++                if (!authorized(call, owner)) return@get
++                val gid = call.parameters["gid"]?.toLongOrNull()
++                    ?: return@get call.respond(HttpStatusCode.BadRequest)
++                val den = gid.findSpiderDen() ?: return@get call.respond(HttpStatusCode.NotFound)
++                val pages = den.info.pages
++                val extensions = if (pages > 0) (0 until pages).map { den.getExtension(it) } else emptyList()
++                call.respondJson(LanPageList(extensions))
++            }
++            get("/api/page/{gid}/{index}") {
++                if (!authorized(call, owner)) return@get
++                val gid = call.parameters["gid"]?.toLongOrNull()
++                    ?: return@get call.respond(HttpStatusCode.BadRequest)
++                val den = gid.findSpiderDen() ?: return@get call.respond(HttpStatusCode.NotFound)
++                val index = call.parameters["index"]?.toIntOrNull()
++                    ?: return@get call.respond(HttpStatusCode.BadRequest)
++                if (index !in 0 until maxOf(den.info.pages, 1)) {
++                    return@get call.respond(HttpStatusCode.NotFound)
++                }
++                val source = runCatching { den.getImageSource(index) }.getOrNull()
++                if (source == null) {
++                    call.respond(HttpStatusCode.NotFound)
++                } else {
++                    source.use {
++                        val contentType = runCatching { it.type.contentType() }
++                            .getOrDefault(ContentType.Application.OctetStream)
++                        call.respondImage(it.source, contentType)
++                    }
++                }
++            }
++            get("/api/progress/{gid}") {
++                if (!authorized(call, owner)) return@get
++                val gid = call.parameters["gid"]?.toLongOrNull()
++                    ?: return@get call.respond(HttpStatusCode.BadRequest)
++                val page = EhDB.getDownloadedReadProgress(gid) ?: -1
++                call.respondJson(LanProgress(gid, page))
++            }
++            post("/api/progress") {
++                if (!authorized(call, owner)) return@post
++                val body = runCatching { json.decodeFromString<LanProgress>(call.receiveText()) }.getOrNull()
++                currentCoroutineContext().ensureActive()
++                if (!authorized(call, owner)) return@post
++                if (body == null || body.gid <= 0L || body.page < 0) {
++                    call.respond(HttpStatusCode.BadRequest)
++                } else {
++                    val saved = EhDB.putDownloadedReadProgress(body.gid, body.page)
++                    call.respond(if (saved) HttpStatusCode.OK else HttpStatusCode.NotFound)
++                }
++            }
++            post("/api/download") {
++                if (!authorized(call, owner)) return@post
++                val body = runCatching { json.decodeFromString<LanDownloadRequest>(call.receiveText()) }.getOrNull()
++                currentCoroutineContext().ensureActive()
++                if (!authorized(call, owner)) return@post
++                if (body == null || body.info.gid <= 0L || body.label != null && !DownloadManager.containLabel(body.label)) {
++                    call.respond(HttpStatusCode.BadRequest)
++                } else {
++                    // Same entry points as the local download button (they need a Context)
++                    with(appCtx) {
++                        DownloadService.startDownload(body.info, body.label)
++                    }
++                    call.respond(HttpStatusCode.OK)
++                }
++            }
++        }
++    }
++
++    private suspend fun authorized(call: ApplicationCall, owner: ShareSession): Boolean {
++        if (!owner.active.get() || !canServe(owner)) {
++            call.respond(HttpStatusCode.ServiceUnavailable)
++            return false
++        }
++        val provided = call.request.header(LAN_AUTH_HEADER) ?: call.request.queryParameters["token"]
++        if (provided == owner.token) return true
++        call.respond(HttpStatusCode.Unauthorized)
++        return false
++    }
++}
++
++internal suspend fun Long.findDownloadDir(): Path? {
++    val info = EhDB.getDownloadInfoSnapshot(this) ?: return null
++    val dirname = info.dirname ?: return null
++    return (downloadLocation / dirname).takeIf { it.isDirectory }
++}
++
++private suspend fun Long.findSpiderDen(): SpiderDen? {
++    val info = EhDB.getDownloadInfoSnapshot(this) ?: return null
++    val dirname = info.dirname ?: return null
++    return SpiderDen(info.galleryInfo, dirname)
++}
++
++internal suspend fun ApplicationCall.respondImage(file: Path, contentType: ContentType) {
++    val descriptor = runCatching { file.openFileDescriptor("r") }.getOrNull()
++        ?: return respond(HttpStatusCode.NotFound)
++    ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
++        respondOutputStream(contentType = contentType, contentLength = descriptor.statSize.takeIf { it >= 0 }) {
++            input.copyTo(this)
++        }
++    }
++}
++
++internal fun String.contentType(): ContentType = when (lowercase()) {
++    "jpg", "jpeg" -> ContentType.Image.JPEG
++    "png" -> ContentType.Image.PNG
++    "gif" -> ContentType.Image.GIF
++    "webp" -> ContentType.Image.WEBP
++    "avif" -> ContentType.Image.AVIF
++    else -> ContentType.Application.OctetStream
++}
++
++private fun Path.contentType(): ContentType = name.substringAfterLast('.', "").contentType()
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/lan/RemoteReading.kt b/app/src/main/kotlin/com/hippo/ehviewer/lan/RemoteReading.kt
+new file mode 100644
+index 0000000..5c137f1
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/lan/RemoteReading.kt
+@@ -0,0 +1,189 @@
++package com.hippo.ehviewer.lan
++
++import arrow.autoCloseScope
++import com.ehviewer.core.data.model.asEntity
++import com.ehviewer.core.model.BaseGalleryInfo
++import com.ehviewer.core.util.logcat
++import com.hippo.ehviewer.EhDB
++import com.hippo.ehviewer.client.EhUtils
++import com.hippo.ehviewer.gallery.PageLoader
++import com.hippo.ehviewer.image.ImageSource
++import com.hippo.ehviewer.image.byteBufferSource
++import com.hippo.ehviewer.util.displayString
++import java.nio.ByteBuffer
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.CoroutineStart
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.cancelAndJoin
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.sync.Semaphore
++import kotlinx.coroutines.sync.withPermit
++import kotlinx.coroutines.withContext
++import moe.tarsin.kt.install
++import okio.Path
++
++/**
++ * Read a gallery that lives on the remote device. Mirrors [com.hippo.ehviewer.gallery.useEhPageLoader]:
++ * the whole reader UI is reused, only the data source differs. Pages are streamed over the LAN,
++ * decoded once and kept in the base class memory cache; nothing is written to disk.
++ */
++suspend inline fun <T> useRemotePageLoader(
++    session: LANSession,
++    info: BaseGalleryInfo,
++    startPage: Int,
++    crossinline block: suspend (PageLoader) -> T,
++): T = autoCloseScope {
++    coroutineScope {
++        // The insert is atomic and preserves any existing local metadata.
++        EhDB.putRemoteHistoryInfo(info.asEntity())
++
++        val extensions = session.pagesFor(info.gid)
++        check(extensions.any { it != null }) { "Remote gallery has no readable pages (archived?)" }
++        val size = extensions.size
++
++        val loader = install(
++            RemotePageLoader(this, session, info, startPage, extensions, size),
++        )
++        block(loader)
++    }
++}
++
++class RemotePageLoader(
++    scope: CoroutineScope,
++    private val session: LANSession,
++    info: BaseGalleryInfo,
++    startPage: Int,
++    private val extensions: List<String?>,
++    size: Int,
++) : PageLoader(scope, info, startPage, size) {
++    // Capture non-null references: the inherited `info` property is nullable
++    private val galleryInfo: BaseGalleryInfo = info
++    private val gid: Long = info.gid
++
++    override val title by lazy { EhUtils.getSuitableTitle(galleryInfo) }
++
++    private class Fetch(val index: Int) {
++        lateinit var job: Job
++
++        @Volatile
++        var decoding: Job? = null
++
++        @Volatile
++        var finishing = false
++    }
++
++    private val lock = Any()
++    private var closed = false
++    private val current = mutableMapOf<Int, Fetch>()
++    private val pending = mutableSetOf<Fetch>()
++    private val permits = Semaphore(4)
++    private val fetched = mutableMapOf<Int, ByteBuffer>()
++
++    private fun isCurrent(fetch: Fetch): Boolean = synchronized(lock) {
++        !closed && current[fetch.index] === fetch
++    }
++
++    private fun startFetch(index: Int, force: Boolean = false) {
++        val next = synchronized(lock) {
++            if (closed) return
++            val previous = current[index]
++            if (!force && previous?.job?.isActive == true && !previous.finishing &&
++                previous.decoding?.isCompleted != true && previous.decoding?.isCancelled != true
++            ) {
++                return
++            }
++            val predecessors = pending.filter { it.index == index }.map { it.job }
++            val next = Fetch(index)
++            next.job = scope.launch(start = CoroutineStart.LAZY) { fetch(next, predecessors) }
++            current[index] = next
++            pending += next
++            next.job.invokeOnCompletion {
++                synchronized(lock) {
++                    pending -= next
++                    if (current[index] === next) current.remove(index)
++                }
++            }
++            next
++        }
++        next.job.start()
++    }
++
++    private suspend fun fetch(fetch: Fetch, predecessors: List<Job>) {
++        val index = fetch.index
++        val valid = { isCurrent(fetch) }
++        var buffer: ByteBuffer? = null
++        try {
++            // Retire every predecessor, including jobs superseded before their lazy start.
++            predecessors.forEach { it.cancelAndJoin() }
++            permits.withPermit {
++                notifyPageWait(index, valid)
++                buffer = session.fetchPage(gid, index) { downloaded, total ->
++                    if (total > 0) notifyPagePercent(index, downloaded.toFloat() / total, valid)
++                }
++                currentCoroutineContext().ensureActive()
++                synchronized(lock) {
++                    if (closed || current[index] !== fetch) return
++                    fetched[index] = buffer
++                }
++                fetch.decoding = decodeSource(index, valid)
++                fetch.decoding!!.join()
++            }
++        } catch (e: CancellationException) {
++            fetch.finishing = true
++            if (fetch.decoding == null) notifyPageFailed(index, null, valid)
++            throw e
++        } catch (e: Exception) {
++            fetch.finishing = true
++            logcat(e)
++            notifyPageFailed(index, e.displayString(), valid)
++        } finally {
++            fetch.finishing = true
++            withContext(NonCancellable) { fetch.decoding?.cancelAndJoin() }
++            synchronized(lock) {
++                if (fetched[index] === buffer) fetched.remove(index)
++            }
++        }
++    }
++
++    override fun prefetchPages(pages: List<Int>, bounds: IntRange) {
++        val obsolete = synchronized(lock) {
++            pending.filter { it.index !in bounds }.map { it.job }
++        }
++        obsolete.forEach(Job::cancel)
++        pages.forEach { startFetch(it) }
++    }
++
++    override fun onRequest(index: Int, force: Boolean, orgImg: Boolean) = startFetch(index, force)
++
++    override fun getImageExtension(index: Int): String? = extensions.getOrNull(index)
++
++    override fun save(index: Int, file: Path): Boolean = false
++
++    override fun openSource(index: Int): ImageSource {
++        val buffer = synchronized(lock) { fetched[index] } ?: error("Page ${index + 1} not fetched yet")
++        return byteBufferSource(buffer) {
++            synchronized(lock) {
++                if (fetched[index] === buffer) fetched.remove(index)
++            }
++        }
++    }
++
++    override fun close() {
++        val stopping = synchronized(lock) {
++            if (closed) return
++            closed = true
++            current.clear()
++            fetched.clear()
++            pending.map { it.job }
++        }
++        stopping.forEach(Job::cancel)
++        super.close()
++    }
++
++    override fun onReadProgressSaved(): (Long, Int) -> Unit = session::enqueueProgress
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ui/CommonOperations.kt b/app/src/main/kotlin/com/hippo/ehviewer/ui/CommonOperations.kt
+index 64d408c..f11309a 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ui/CommonOperations.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ui/CommonOperations.kt
+@@ -47,6 +47,7 @@ import com.ehviewer.core.model.GalleryInfo.Companion.LOCAL_FAVORITED
+ import com.ehviewer.core.model.GalleryInfo.Companion.NOT_FAVORITED
+ import com.ehviewer.core.ui.component.LabeledCheckbox
+ import com.ehviewer.core.util.isAtLeastT
++import com.ehviewer.core.util.logcat
+ import com.ehviewer.core.util.mapToLongArray
+ import com.ehviewer.core.util.toEpochMillis
+ import com.ehviewer.core.util.toLocalDateTime
+@@ -61,6 +62,7 @@ import com.hippo.ehviewer.download.DownloadService
+ import com.hippo.ehviewer.download.downloadDir
+ import com.hippo.ehviewer.download.downloadLocation
+ import com.hippo.ehviewer.download.tempDownloadDir
++import com.hippo.ehviewer.lan.LANClient
+ import com.hippo.ehviewer.ui.destinations.ReaderScreenDestination
+ import com.hippo.ehviewer.ui.reader.ReaderScreenArgs
+ import com.hippo.ehviewer.ui.tools.DialogState
+@@ -77,6 +79,7 @@ import com.hippo.ehviewer.util.requestPermission
+ import com.hippo.ehviewer.util.restartApplication
+ import com.ramcosta.composedestinations.navigation.DestinationsNavigator
+ import kotlin.time.Clock
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.withLock
+ import kotlinx.datetime.DateTimeUnit
+@@ -116,6 +119,39 @@ fun getFavoriteIcon(favorited: Boolean) = if (favorited) Icons.Default.Favorite
+ 
+ context(_: DialogState, _: MainActivity)
+ suspend fun startDownload(forceDefault: Boolean, vararg galleryInfos: BaseGalleryInfo) {
++    if (galleryInfos.isEmpty()) return
++    // Capture the destination before showing the dialog so a batch cannot switch servers.
++    val remote = LANClient.connectedSession()
++    if (remote != null) {
++        val target = awaitSelectItem(
++            listOf(string(R.string.lan_download_to_local), string(R.string.lan_download_to_remote)),
++            title = R.string.lan_download_target,
++        )
++        if (target == 1) {
++            val batch = galleryInfos.distinctBy { it.gid }
++            var submitted = 0
++            try {
++                for (info in batch) {
++                    remote.requestDownload(info)
++                    submitted++
++                }
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                logcat("LANDownload", e)
++                return tip(string(R.string.lan_remote_download_failed, submitted, batch.size))
++            }
++            tip(R.string.lan_remote_download_added)
++            try {
++                remote.refresh()
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                logcat("LANDownload", e)
++            }
++            return
++        }
++    }
+     if (isAtLeastT) {
+         requestPermission(Manifest.permission.POST_NOTIFICATIONS)
+     }
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ui/MainActivity.kt b/app/src/main/kotlin/com/hippo/ehviewer/ui/MainActivity.kt
+index 061f19d..33013a5 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ui/MainActivity.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ui/MainActivity.kt
+@@ -128,6 +128,7 @@ import com.hippo.ehviewer.client.parser.GalleryPageUrlParser
+ import com.hippo.ehviewer.collectAsState
+ import com.hippo.ehviewer.download.DownloadService
+ import com.hippo.ehviewer.download.downloadLocation
++import com.hippo.ehviewer.lan.AppLockState
+ import com.hippo.ehviewer.ui.destinations.DownloadScreenDestination
+ import com.hippo.ehviewer.ui.destinations.DownloadsScreenDestination
+ import com.hippo.ehviewer.ui.destinations.FavouritesScreenDestination
+@@ -183,6 +184,17 @@ private val navItems = arrayOf<Triple<Direction, Int, ImageVector>>(
+ 
+ class MainActivity : AppCompatActivity() {
+ 
++    override fun onResume() {
++        AppLockState.onResume()
++        super.onResume()
++        if (!isAuthenticationSupported()) AppLockState.setLocked(false)
++    }
++
++    override fun onPause() {
++        AppLockState.onPause()
++        super.onPause()
++    }
++
+     private var shareUrl: String? = null
+ 
+     @Composable
+@@ -207,6 +219,7 @@ class MainActivity : AppCompatActivity() {
+ 
+     @SuppressLint("UnusedMaterial3ScaffoldPaddingParameter")
+     override fun onCreate(savedInstanceState: Bundle?) {
++        AppLockState.onPause()
+         installSplashScreen().setKeepOnScreenCondition { !initialized }
+         super.onCreate(savedInstanceState)
+         enableEdgeToEdge()
+@@ -277,6 +290,17 @@ class MainActivity : AppCompatActivity() {
+                 SecurityScreen(onError = { moveTaskToBack(true) }, modifier = Modifier.zIndex(1f))
+             }
+ 
++            // While LAN sharing is active, keep the screen on so the server stays reachable
++            val lanShareRunning by com.hippo.ehviewer.lan.LANShareServer.isRunning.collectAsState()
++            DisposableEffect(lanShareRunning) {
++                if (lanShareRunning) {
++                    window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++                }
++                onDispose {
++                    window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++                }
++            }
++
+             val cannotParse = stringResource(R.string.error_cannot_parse_the_url)
+             LaunchedEffect(Unit) {
+                 intentFlow.collect { intent ->
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ui/SecurityScreen.kt b/app/src/main/kotlin/com/hippo/ehviewer/ui/SecurityScreen.kt
+index c88bd1b..b2d1ce1 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ui/SecurityScreen.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ui/SecurityScreen.kt
+@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
+ import com.ehviewer.core.i18n.R
+ import com.hippo.ehviewer.Settings
+ import com.hippo.ehviewer.collectAsState
++import com.hippo.ehviewer.lan.AppLockState
+ import kotlin.time.Duration.Companion.minutes
+ import kotlin.time.TimeSource
+ 
+@@ -59,7 +60,10 @@ fun SecurityScreen(onError: () -> Unit, modifier: Modifier) {
+     val launcher = rememberAuthenticationLauncher { result ->
+         isAuthenticating = false
+         when (result) {
+-            is AuthenticationResult.Success -> locked = false
++            is AuthenticationResult.Success -> {
++                locked = false
++                AppLockState.setLocked(false)
++            }
+             else -> onError()
+         }
+     }
+@@ -78,6 +82,7 @@ fun SecurityScreen(onError: () -> Unit, modifier: Modifier) {
+         if (security && leaveTime.elapsedNow() > securityDelay) {
+             locked = true
+         }
++        AppLockState.setLocked(locked)
+         onPauseOrDispose {
+             if (!locked) {
+                 leaveTime = TimeSource.Monotonic.markNow()
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ui/main/GalleryInfo.kt b/app/src/main/kotlin/com/hippo/ehviewer/ui/main/GalleryInfo.kt
+index be365e3..6606b54 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ui/main/GalleryInfo.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ui/main/GalleryInfo.kt
+@@ -61,6 +61,7 @@ fun GalleryInfoListItem(
+     modifier: Modifier = Modifier,
+     isInFavScene: Boolean = false,
+     interactionSource: MutableInteractionSource = remember { MutableInteractionSource() },
++    thumb: (@Composable (Modifier) -> Unit)? = null,
+ ) = CrystalCard(
+     modifier = modifier,
+     onClick = onClick,
+@@ -68,11 +69,15 @@ fun GalleryInfoListItem(
+     interactionSource = interactionSource,
+ ) {
+     Row {
+-        with(listThumbGenerator) {
+-            EhThumbCard(
+-                key = info,
+-                modifier = Modifier.aspectRatio(DEFAULT_RATIO),
+-            )
++        if (thumb != null) {
++            thumb(Modifier.aspectRatio(DEFAULT_RATIO))
++        } else {
++            with(listThumbGenerator) {
++                EhThumbCard(
++                    key = info,
++                    modifier = Modifier.aspectRatio(DEFAULT_RATIO),
++                )
++            }
+         }
+         Column(modifier = Modifier.padding(start = 8.dp, top = 2.dp, end = 4.dp, bottom = 4.dp)) {
+             Text(
+@@ -115,7 +120,8 @@ fun GalleryInfoListItem(
+                     GalleryListCardRating(rating = info.rating, modifier = Modifier.padding(top = 1.dp, bottom = 3.dp))
+                     Spacer(modifier = Modifier.weight(1f))
+                     val downloaded by DownloadManager.collectContainDownloadInfo(info.gid)
+-                    if (downloaded) {
++                    val remote by com.hippo.ehviewer.lan.LANClient.snapshot.collectAsState()
++                    if (downloaded || info.gid in remote.remoteGids) {
+                         Icon(
+                             Icons.Default.Download,
+                             contentDescription = null,
+@@ -162,6 +168,7 @@ fun GalleryInfoGridItem(
+     showProgress: Boolean = true,
+     showFavoriteStatus: Boolean = true,
+     interactionSource: MutableInteractionSource = remember { MutableInteractionSource() },
++    thumb: (@Composable (Modifier) -> Unit)? = null,
+ ) = ElevatedCard(
+     modifier = modifier,
+     onClick = onClick,
+@@ -179,14 +186,18 @@ fun GalleryInfoGridItem(
+                     }
+                     mutableFloatStateOf(ratio)
+                 }
+-                AsyncImage(
+-                    model = requestOf(info),
+-                    contentDescription = null,
+-                    modifier = Modifier.aspectRatio(ratio),
+-                    onSuccess = {
+-                        ratio = (it.result.image.width.toFloat() / it.result.image.height).coerceIn(MIN_RATIO, MAX_RATIO)
+-                    },
+-                )
++                if (thumb != null) {
++                    thumb(Modifier.aspectRatio(ratio))
++                } else {
++                    AsyncImage(
++                        model = requestOf(info),
++                        contentDescription = null,
++                        modifier = Modifier.aspectRatio(ratio),
++                        onSuccess = {
++                            ratio = (it.result.image.width.toFloat() / it.result.image.height).coerceIn(MIN_RATIO, MAX_RATIO)
++                        },
++                    )
++                }
+             }
+         }
+         val categoryColor = EhUtils.getCategoryColor(info.category)
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ui/reader/ReaderScreen.kt b/app/src/main/kotlin/com/hippo/ehviewer/ui/reader/ReaderScreen.kt
+index 91bf04e..6f5765b 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ui/reader/ReaderScreen.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ui/reader/ReaderScreen.kt
+@@ -75,6 +75,8 @@ import com.hippo.ehviewer.gallery.status
+ import com.hippo.ehviewer.gallery.unblock
+ import com.hippo.ehviewer.gallery.useArchivePageLoader
+ import com.hippo.ehviewer.gallery.useEhPageLoader
++import com.hippo.ehviewer.lan.LANClient
++import com.hippo.ehviewer.lan.useRemotePageLoader
+ import com.hippo.ehviewer.ui.MainActivity
+ import com.hippo.ehviewer.ui.Screen
+ import com.hippo.ehviewer.ui.theme.EhTheme
+@@ -379,12 +381,19 @@ context(_: Context, _: DialogState, nav: DestinationsNavigator)
+ suspend inline fun <T> usePageLoader(args: ReaderScreenArgs, crossinline block: suspend (PageLoader) -> T) = when (args) {
+     is ReaderScreenArgs.Gallery -> {
+         val info = args.info
+-        val page = args.page.takeUnless { it == -1 } ?: EhDB.getReadProgress(info.gid)
++        val progress = args.page.takeUnless { it == -1 } ?: EhDB.getReadProgressOrNull(info.gid)
++        val localPage = progress ?: 0
+         val archive = DownloadManager.getDownloadInfo(info.gid)?.archiveFile
+-        if (archive != null) {
+-            useArchivePageLoader(archive, info, page, info.hasAds, { error("Managed Archive have password???") }, block)
+-        } else {
+-            useEhPageLoader(info, page, block)
++        val remoteSession = LANClient.readSession(info.gid)
++        when {
++            archive != null -> useArchivePageLoader(archive, info, localPage, info.hasAds, { error("Managed Archive have password???") }, block)
++            // Local download wins over the remote copy
++            DownloadManager.containDownloadInfo(info.gid) -> useEhPageLoader(info, localPage, block)
++            remoteSession != null -> {
++                val page = progress ?: remoteSession.fetchProgress(info.gid).coerceAtLeast(0)
++                useRemotePageLoader(remoteSession, info, page, block)
++            }
++            else -> useEhPageLoader(info, localPage, block)
+         }
+     }
+     is ReaderScreenArgs.Archive -> useArchivePageLoader(
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt b/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt
+index c278b6b..26fb3fd 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt
+@@ -1,9 +1,13 @@
+ package com.hippo.ehviewer.ui.screen
+ 
++import android.Manifest
+ import android.content.Context
+ import android.view.ViewConfiguration
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.compose.animation.AnimatedVisibilityScope
+ import androidx.compose.animation.Crossfade
++import androidx.compose.animation.SharedTransitionScope
+ import androidx.compose.animation.core.animateDpAsState
+ import androidx.compose.foundation.background
+ import androidx.compose.foundation.clickable
+@@ -12,22 +16,30 @@ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.PaddingValues
+ import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
+ import androidx.compose.foundation.layout.WindowInsets
+ import androidx.compose.foundation.layout.WindowInsetsSides
+ import androidx.compose.foundation.layout.asPaddingValues
++import androidx.compose.foundation.layout.aspectRatio
+ import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
+ import androidx.compose.foundation.layout.height
+ import androidx.compose.foundation.layout.only
+ import androidx.compose.foundation.layout.padding
+ import androidx.compose.foundation.layout.plus
+ import androidx.compose.foundation.layout.systemBars
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.lazy.LazyColumn
+ import androidx.compose.foundation.lazy.items
+ import androidx.compose.foundation.lazy.itemsIndexed
+ import androidx.compose.foundation.lazy.rememberLazyListState
++import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
+ import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
++import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
+ import androidx.compose.foundation.lazy.staggeredgrid.items
+ import androidx.compose.foundation.text.input.rememberTextFieldState
+ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
++import androidx.compose.foundation.text.selection.SelectionContainer
+ import androidx.compose.material.icons.Icons
+ import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+ import androidx.compose.material.icons.automirrored.filled.Sort
+@@ -38,6 +50,7 @@ import androidx.compose.material.icons.filled.Download
+ import androidx.compose.material.icons.filled.Edit
+ import androidx.compose.material.icons.filled.FilterList
+ import androidx.compose.material.icons.filled.GridView
++import androidx.compose.material.icons.filled.Lan
+ import androidx.compose.material.icons.filled.MoreVert
+ import androidx.compose.material.icons.filled.NewLabel
+ import androidx.compose.material.icons.filled.Pause
+@@ -45,6 +58,8 @@ import androidx.compose.material.icons.filled.PlayArrow
+ import androidx.compose.material.icons.filled.Reorder
+ import androidx.compose.material.icons.filled.Settings
+ import androidx.compose.material.icons.filled.Shuffle
++import androidx.compose.material3.Badge
++import androidx.compose.material3.Card
+ import androidx.compose.material3.CardDefaults
+ import androidx.compose.material3.CircularWavyProgressIndicator
+ import androidx.compose.material3.DropdownMenu
+@@ -53,10 +68,15 @@ import androidx.compose.material3.Icon
+ import androidx.compose.material3.IconButton
+ import androidx.compose.material3.IconButtonDefaults
+ import androidx.compose.material3.ListItem
++import androidx.compose.material3.LocalContentColor
+ import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.ShapeDefaults
+ import androidx.compose.material3.SwipeToDismissBoxDefaults
+ import androidx.compose.material3.SwipeToDismissBoxValue
++import androidx.compose.material3.Switch
+ import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
+ import androidx.compose.material3.TopAppBar
+ import androidx.compose.material3.fork.SwipeToDismissBox
+ import androidx.compose.material3.fork.SwipeToDismissBoxState
+@@ -69,7 +89,9 @@ import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.mutableStateListOf
+ import androidx.compose.runtime.mutableStateMapOf
+ import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.produceState
+ import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
+ import androidx.compose.runtime.rememberUpdatedState
+ import androidx.compose.runtime.saveable.rememberSaveable
+ import androidx.compose.runtime.saveable.rememberSerializable
+@@ -81,13 +103,19 @@ import androidx.compose.ui.geometry.Offset
+ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+ import androidx.compose.ui.input.nestedscroll.nestedScroll
++import androidx.compose.ui.layout.ContentScale
+ import androidx.compose.ui.platform.LocalDensity
+ import androidx.compose.ui.res.dimensionResource
+ import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.text.style.TextAlign
++import androidx.compose.ui.text.style.TextOverflow
+ import androidx.compose.ui.unit.dp
++import androidx.lifecycle.compose.LifecycleResumeEffect
+ import arrow.core.partially1
++import coil3.compose.AsyncImage
+ import com.ehviewer.core.database.model.DownloadInfo
+ import com.ehviewer.core.i18n.R
++import com.ehviewer.core.model.BaseGalleryInfo
+ import com.ehviewer.core.model.TagNamespace
+ import com.ehviewer.core.ui.component.FAB_ANIMATE_TIME
+ import com.ehviewer.core.ui.component.FabLayout
+@@ -98,14 +126,18 @@ import com.ehviewer.core.ui.component.ProvideSideSheetContent
+ import com.ehviewer.core.ui.icons.EhIcons
+ import com.ehviewer.core.ui.icons.big.Download
+ import com.ehviewer.core.ui.util.HapticFeedbackType
++import com.ehviewer.core.ui.util.SharedElementBox
++import com.ehviewer.core.ui.util.TransitionsVisibilityScope
+ import com.ehviewer.core.ui.util.asyncState
+ import com.ehviewer.core.ui.util.ifTrueThen
++import com.ehviewer.core.ui.util.listThumbGenerator
+ import com.ehviewer.core.ui.util.rememberHapticFeedback
+ import com.ehviewer.core.ui.util.rememberInVM
+ import com.ehviewer.core.ui.util.takeAndClear
+ import com.ehviewer.core.ui.util.thenIf
+ import com.ehviewer.core.util.launch
+ import com.ehviewer.core.util.launchIO
++import com.ehviewer.core.util.logcat
+ import com.ehviewer.core.util.mapToLongArray
+ import com.ehviewer.core.util.onEachLatest
+ import com.ehviewer.core.util.withNonCancellableContext
+@@ -119,11 +151,19 @@ import com.hippo.ehviewer.download.DownloadManager
+ import com.hippo.ehviewer.download.DownloadService
+ import com.hippo.ehviewer.download.DownloadsFilterMode
+ import com.hippo.ehviewer.download.SortMode
++import com.hippo.ehviewer.lan.LANClient
++import com.hippo.ehviewer.lan.LANConnState
++import com.hippo.ehviewer.lan.LANPermission
++import com.hippo.ehviewer.lan.LANSettings
++import com.hippo.ehviewer.lan.LANShareServer
++import com.hippo.ehviewer.lan.lanImageLoader
++import com.hippo.ehviewer.lan.normalizePairingToken
+ import com.hippo.ehviewer.ui.DrawerHandle
+ import com.hippo.ehviewer.ui.Screen
+ import com.hippo.ehviewer.ui.confirmRemoveDownloadRange
+ import com.hippo.ehviewer.ui.main.DownloadCard
+ import com.hippo.ehviewer.ui.main.GalleryInfoGridItem
++import com.hippo.ehviewer.ui.main.GalleryInfoListItem
+ import com.hippo.ehviewer.ui.navToReader
+ import com.hippo.ehviewer.ui.showMoveDownloadLabelList
+ import com.hippo.ehviewer.ui.tools.DialogState
+@@ -136,7 +176,11 @@ import com.ramcosta.composedestinations.annotation.Destination
+ import com.ramcosta.composedestinations.annotation.RootGraph
+ import com.ramcosta.composedestinations.navigation.DestinationsNavigator
+ import kotlin.math.roundToInt
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.delay
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
+ import moe.tarsin.navigate
+ import sh.calvin.reorderable.ReorderableItem
+ import sh.calvin.reorderable.rememberReorderableLazyListState
+@@ -154,6 +198,7 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) =
+     var searchBarExpanded by rememberSaveable { mutableStateOf(false) }
+     var searchBarOffsetY by remember { mutableIntStateOf(0) }
+     val animateItems by Settings.animateItems.collectAsState()
++    var showRemote by rememberSaveable { mutableStateOf(false) }
+ 
+     var fabExpanded by remember { mutableStateOf(false) }
+     var fabHidden by remember { mutableStateOf(false) }
+@@ -498,6 +543,13 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) =
+         trailingIcon = {
+             var expanded by remember { mutableStateOf(false) }
+             val sideSheetState = LocalSideSheetState.current
++            IconButton(onClick = { showRemote = !showRemote }, shapes = IconButtonDefaults.shapes()) {
++                Icon(
++                    imageVector = Icons.Default.Lan,
++                    contentDescription = null,
++                    tint = if (showRemote) MaterialTheme.colorScheme.primary else LocalContentColor.current,
++                )
++            }
+             IconButton(onClick = { gridView = !gridView }, shapes = IconButtonDefaults.shapes()) {
+                 val icon = if (gridView) Icons.AutoMirrored.Default.ViewList else Icons.Default.GridView
+                 Icon(imageVector = icon, contentDescription = null)
+@@ -555,6 +607,17 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) =
+             }
+         },
+     ) { contentPadding ->
++        if (showRemote) {
++            RemoteDownloadsPane(
++                contentPadding = contentPadding,
++                keyword = filterState.keyword,
++                gridView = gridView,
++                showProgress = showProgress,
++                onOpen = { info -> navToReader(info) },
++                onDetails = { info -> navigate(info.asDst()) },
++            )
++            return@SearchBarScreen
++        }
+         val height by collectListThumbSizeAsState()
+         val realPadding = contentPadding + PaddingValues(dimensionResource(id = com.hippo.ehviewer.R.dimen.gallery_list_margin_h), dimensionResource(id = com.hippo.ehviewer.R.dimen.gallery_list_margin_v))
+         val searchBarConnection = remember {
+@@ -681,7 +744,7 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) =
+     )
+ 
+     FabLayout(
+-        hidden = hideFab && !selectMode,
++        hidden = (hideFab && !selectMode) || showRemote,
+         expanded = fabExpanded || selectMode,
+         onExpandChanged = {
+             fabExpanded = it
+@@ -754,3 +817,346 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) =
+ }
+ 
+ private const val LABEL_PREFIX = "label:"
++
++@Composable
++context(_: SharedTransitionScope, _: TransitionsVisibilityScope, _: DialogState)
++private fun RemoteDownloadsPane(
++    contentPadding: PaddingValues,
++    keyword: String,
++    gridView: Boolean,
++    showProgress: Boolean,
++    onOpen: (BaseGalleryInfo) -> Unit,
++    onDetails: (BaseGalleryInfo) -> Unit,
++) {
++    val scope = rememberCoroutineScope()
++    var permissionGranted by remember { mutableStateOf(LANPermission.isGranted()) }
++    // Unregistering the launcher and cancelling scope retire pending actions with this pane.
++    var permissionAction by remember { mutableStateOf<(suspend () -> Unit)?>(null) }
++    val requestingPermission = permissionAction != null
++    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
++        permissionGranted = granted
++        val action = permissionAction
++        permissionAction = null
++        if (granted && action != null) scope.launch { action() }
++    }
++    val remote by LANClient.snapshot.collectAsState()
++    val connState = remote.state
++    val remoteList = remote.remoteList
++    var shareEnabled by LANSettings.shareEnabled.asMutableState()
++    val shareRunning by LANShareServer.isRunning.collectAsState()
++    val shareError by LANShareServer.lastError.collectAsState()
++    val shareToken by LANSettings.shareToken.collectAsState()
++    var editingToken by remember { mutableStateOf(false) }
++    var tokenError by remember { mutableStateOf<String?>(null) }
++    val tokenTitle = stringResource(R.string.lan_edit_share_token)
++    val tokenHint = stringResource(R.string.lan_share_token_hint)
++    val invalidToken = stringResource(R.string.lan_share_token_invalid)
++    val saveTokenFailed = stringResource(R.string.lan_share_token_save_failed)
++    val port = remember { LANSettings.sharePort.value }
++    val height by collectListThumbSizeAsState()
++    val thumbColumns by Settings.thumbColumns.collectAsState()
++    val animateItems by Settings.animateItems.collectAsState()
++    val gridInterval = dimensionResource(com.hippo.ehviewer.R.dimen.gallery_grid_interval)
++    val realPadding = contentPadding + PaddingValues(dimensionResource(com.hippo.ehviewer.R.dimen.gallery_list_margin_h), dimensionResource(com.hippo.ehviewer.R.dimen.gallery_list_margin_v))
++    val addresses by produceState(emptyList<String>(), shareRunning) {
++        value = emptyList()
++        while (shareRunning) {
++            value = withContext(Dispatchers.IO) { LANShareServer.localAddresses() }
++            delay(5_000)
++        }
++    }
++
++    LifecycleResumeEffect(Unit) {
++        permissionGranted = LANPermission.isGranted()
++        onPauseOrDispose { }
++    }
++
++    fun withAccess(action: suspend () -> Unit) {
++        if (permissionAction != null) return
++        permissionGranted = LANPermission.isGranted()
++        if (permissionGranted) {
++            scope.launch { action() }
++        } else {
++            permissionAction = action
++            permissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
++        }
++    }
++
++    // Try the stored configuration once when the pane is opened
++    LaunchedEffect(Unit) {
++        if (permissionGranted && LANClient.hasStoredConfig() && LANClient.snapshot.value.state == LANConnState.Disconnected) {
++            LANClient.connect()
++        }
++    }
++
++    LazyVerticalStaggeredGrid(
++        columns = StaggeredGridCells.Fixed(if (gridView) thumbColumns else 1),
++        modifier = Modifier.fillMaxSize(),
++        contentPadding = realPadding,
++        verticalItemSpacing = if (gridView) gridInterval else dimensionResource(com.hippo.ehviewer.R.dimen.gallery_list_interval),
++        horizontalArrangement = Arrangement.spacedBy(gridInterval),
++    ) {
++        if (!permissionGranted) {
++            item(key = "permission", span = StaggeredGridItemSpan.FullLine) {
++                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
++                    Text(text = stringResource(R.string.lan_permission_required))
++                    TextButton(
++                        enabled = !requestingPermission,
++                        onClick = {
++                            withAccess {
++                                if (LANClient.hasStoredConfig()) LANClient.connect()
++                            }
++                        },
++                    ) {
++                        Text(text = stringResource(R.string.lan_grant_permission))
++                    }
++                }
++            }
++        }
++        item(key = "share", span = StaggeredGridItemSpan.FullLine) {
++            ListItem(
++                headlineContent = { Text(text = stringResource(R.string.lan_share)) },
++                supportingContent = {
++                    Column {
++                        if (shareEnabled) {
++                            if (shareRunning) {
++                                SelectionContainer {
++                                    Column {
++                                        addresses.distinct().forEach { Text(text = "http://$it:$port") }
++                                    }
++                                }
++                            } else {
++                                shareError?.let { Text(text = it, color = MaterialTheme.colorScheme.error) }
++                            }
++                        }
++                    }
++                },
++                trailingContent = {
++                    Switch(
++                        checked = shareEnabled,
++                        enabled = !requestingPermission,
++                        onCheckedChange = { enabled ->
++                            if (!enabled) {
++                                shareEnabled = false
++                            } else {
++                                withAccess { shareEnabled = true }
++                            }
++                        },
++                    )
++                },
++            )
++        }
++        item(key = "shareToken", span = StaggeredGridItemSpan.FullLine) {
++            ListItem(
++                headlineContent = { Text(text = stringResource(R.string.lan_share_token)) },
++                supportingContent = {
++                    Column {
++                        SelectionContainer {
++                            Text(text = shareToken ?: stringResource(R.string.lan_share_token_unset))
++                        }
++                        tokenError?.let { Text(text = it, color = MaterialTheme.colorScheme.error) }
++                    }
++                },
++                trailingContent = {
++                    TextButton(
++                        enabled = !editingToken,
++                        onClick = {
++                            if (!editingToken) {
++                                editingToken = true
++                                tokenError = null
++                                scope.launch {
++                                    try {
++                                        val input = awaitInputText(initial = shareToken.orEmpty(), title = tokenTitle, hint = tokenHint) {
++                                            if (normalizePairingToken(it) == null) raise(invalidToken)
++                                        }
++                                        withContext(Dispatchers.IO) { LANSettings.setShareToken(input) }
++                                    } catch (e: CancellationException) {
++                                        throw e
++                                    } catch (e: Exception) {
++                                        logcat(e)
++                                        tokenError = saveTokenFailed
++                                    } finally {
++                                        editingToken = false
++                                    }
++                                }
++                            }
++                        },
++                    ) {
++                        Text(text = stringResource(R.string.lan_edit_share_token))
++                    }
++                },
++            )
++        }
++        item(key = "connect", span = StaggeredGridItemSpan.FullLine) {
++            var addressInput by rememberSaveable {
++                mutableStateOf(LANSettings.remoteAddress.value.orEmpty())
++            }
++            var tokenInput by rememberSaveable {
++                mutableStateOf(LANSettings.remoteToken.value.orEmpty())
++            }
++            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
++                Text(
++                    text = stringResource(R.string.lan_connect_title),
++                    style = MaterialTheme.typography.titleSmall,
++                )
++                when (connState) {
++                    LANConnState.Connected -> {
++                        Row(verticalAlignment = Alignment.CenterVertically) {
++                            Text(
++                                text = stringResource(R.string.lan_state_connected),
++                                color = MaterialTheme.colorScheme.primary,
++                            )
++                            Spacer(modifier = Modifier.weight(1f))
++                            TextButton(onClick = { scope.launch { LANClient.refresh() } }) {
++                                Text(text = stringResource(R.string.lan_refresh))
++                            }
++                            TextButton(onClick = { LANClient.disconnect() }) {
++                                Text(text = stringResource(R.string.lan_disconnect))
++                            }
++                        }
++                    }
++                    LANConnState.Connecting -> {
++                        Text(text = stringResource(R.string.lan_state_connecting))
++                    }
++                    else -> {
++                        OutlinedTextField(
++                            value = addressInput,
++                            onValueChange = { addressInput = it },
++                            label = { Text(text = stringResource(R.string.lan_address_hint)) },
++                            singleLine = true,
++                            modifier = Modifier.fillMaxWidth(),
++                        )
++                        OutlinedTextField(
++                            value = tokenInput,
++                            onValueChange = { tokenInput = it },
++                            label = { Text(text = stringResource(R.string.lan_token_hint)) },
++                            singleLine = true,
++                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
++                        )
++                        when (connState) {
++                            LANConnState.Unreachable -> {
++                                Text(
++                                    text = stringResource(R.string.lan_state_unreachable),
++                                    color = MaterialTheme.colorScheme.error,
++                                    modifier = Modifier.padding(top = 4.dp),
++                                )
++                            }
++                            LANConnState.AuthFailed -> {
++                                Text(
++                                    text = stringResource(R.string.lan_state_auth_failed),
++                                    color = MaterialTheme.colorScheme.error,
++                                    modifier = Modifier.padding(top = 4.dp),
++                                )
++                            }
++                            LANConnState.PermissionRequired -> {
++                                Text(
++                                    text = stringResource(R.string.lan_permission_required),
++                                    color = MaterialTheme.colorScheme.error,
++                                    modifier = Modifier.padding(top = 4.dp),
++                                )
++                            }
++                            else -> {}
++                        }
++                        TextButton(
++                            enabled = !requestingPermission,
++                            onClick = { withAccess { LANClient.connect(addressInput, tokenInput) } },
++                            modifier = Modifier.align(Alignment.End).padding(top = 4.dp),
++                        ) {
++                            Text(text = stringResource(R.string.lan_connect))
++                        }
++                    }
++                }
++            }
++        }
++        if (connState == LANConnState.Connected) {
++            val entries = if (keyword.isBlank()) {
++                remoteList
++            } else {
++                remoteList.filter { entry ->
++                    entry.info.title?.contains(keyword, ignoreCase = true) == true ||
++                        entry.info.titleJpn?.contains(keyword, ignoreCase = true) == true
++                }
++            }
++            if (entries.isEmpty()) {
++                item(key = "empty", span = StaggeredGridItemSpan.FullLine) {
++                    Text(
++                        text = stringResource(R.string.lan_remote_empty),
++                        style = MaterialTheme.typography.headlineSmall,
++                        modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp),
++                        textAlign = TextAlign.Center,
++                    )
++                }
++            } else {
++                items(entries, key = { it.info.gid }) { entry ->
++                    val info = entry.info
++                    val thumbUrl = remote.thumbUrl(info.gid)
++                    Column(Modifier.thenIf(animateItems) { animateItem() }) {
++                        if (gridView) {
++                            GalleryInfoGridItem(
++                                onClick = { onOpen(info) },
++                                onLongClick = { onDetails(info) },
++                                info = info,
++                                showLanguage = false,
++                                showProgress = showProgress,
++                                thumb = { RemoteGalleryCover(thumbUrl = thumbUrl, downloadState = entry.state, modifier = it) },
++                            )
++                        } else {
++                            GalleryInfoListItem(
++                                onClick = { onOpen(info) },
++                                onLongClick = { onDetails(info) },
++                                info = info,
++                                showPages = true,
++                                showProgress = showProgress,
++                                modifier = Modifier.height(height),
++                                thumb = { modifier ->
++                                    Card(onClick = { onDetails(info) }, modifier = modifier) {
++                                        with(listThumbGenerator) {
++                                            SharedElementBox(key = "${info.gid}", shape = ShapeDefaults.Medium) {
++                                                RemoteGalleryCover(thumbUrl = thumbUrl, downloadState = entry.state, modifier = Modifier.fillMaxSize())
++                                            }
++                                        }
++                                    }
++                                },
++                            )
++                        }
++                        if (entry.archived) {
++                            Text(
++                                text = stringResource(R.string.lan_remote_archived),
++                                style = MaterialTheme.typography.labelSmall,
++                                modifier = Modifier.padding(4.dp),
++                            )
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
++@Composable
++private fun RemoteGalleryCover(
++    thumbUrl: String,
++    downloadState: Int,
++    modifier: Modifier,
++) {
++    val stateText = when (downloadState) {
++        DownloadInfo.STATE_NONE -> stringResource(R.string.download_state_none)
++        DownloadInfo.STATE_WAIT -> stringResource(R.string.download_state_wait)
++        DownloadInfo.STATE_DOWNLOAD -> stringResource(R.string.download_state_downloading)
++        DownloadInfo.STATE_FAILED -> stringResource(R.string.download_state_failed)
++        else -> null
++    }
++    Box(modifier) {
++        AsyncImage(
++            model = thumbUrl,
++            imageLoader = lanImageLoader,
++            contentDescription = null,
++            contentScale = ContentScale.Crop,
++            modifier = Modifier.matchParentSize(),
++        )
++        Badge(modifier = Modifier.align(Alignment.BottomStart).padding(4.dp)) {
++            val remote = stringResource(R.string.lan_remote_badge)
++            Text(text = if (stateText == null) remote else "$remote · $stateText")
++        }
++    }
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/GalleryDetailContent.kt b/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/GalleryDetailContent.kt
+index bd3a76e..9792e76 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/GalleryDetailContent.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/GalleryDetailContent.kt
+@@ -250,7 +250,9 @@ fun GalleryDetailContent(
+     fun onDownloadButtonClick() {
+         galleryDetail ?: return
+         if (DownloadManager.getDownloadState(galleryDetail.gid) == DownloadInfo.STATE_INVALID) {
+-            launchUI { startDownload(false, galleryDetail.galleryInfo) }
++            launchUI {
++                startDownload(false, galleryDetail.galleryInfo)
++            }
+         } else {
+             launch { confirmRemoveDownload(galleryDetail) }
+         }
+diff --git a/app/src/main/res/xml/network_security_config.xml b/app/src/main/res/xml/network_security_config.xml
+index 65ea572..bdf74b0 100644
+--- a/app/src/main/res/xml/network_security_config.xml
++++ b/app/src/main/res/xml/network_security_config.xml
+@@ -16,4 +16,6 @@
+   ~ If not, see <https://www.gnu.org/licenses/>.
+   -->
+ <network-security-config>
++    <!-- Permit cleartext for LAN gallery sharing (personal use) -->
++    <base-config cleartextTrafficPermitted="true" />
+ </network-security-config>
+diff --git a/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/DownloadsDao.kt b/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/DownloadsDao.kt
+index 3a830df..b942f4e 100644
+--- a/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/DownloadsDao.kt
++++ b/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/DownloadsDao.kt
+@@ -31,6 +31,10 @@ interface DownloadsDao {
+     @Query("SELECT * FROM DOWNLOADS LEFT JOIN DOWNLOAD_DIRNAME USING(GID) ORDER BY TIME DESC")
+     suspend fun joinList(): List<DownloadInfo>
+ 
++    @Transaction
++    @Query("SELECT * FROM DOWNLOADS LEFT JOIN DOWNLOAD_DIRNAME USING(GID) WHERE GID = :gid")
++    suspend fun join(gid: Long): DownloadInfo?
++
+     @Update
+     suspend fun update(downloadInfo: List<DownloadEntity>)
+ 
+diff --git a/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/HistoryDao.kt b/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/HistoryDao.kt
+index 8940f6e..89f769d 100644
+--- a/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/HistoryDao.kt
++++ b/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/HistoryDao.kt
+@@ -5,12 +5,22 @@ import androidx.room.Dao
+ import androidx.room.Insert
+ import androidx.room.OnConflictStrategy
+ import androidx.room.Query
++import androidx.room.Transaction
+ import androidx.room.Upsert
+ import com.ehviewer.core.database.model.GalleryEntity
+ import com.ehviewer.core.database.model.HistoryInfo
+ 
+ @Dao
+ interface HistoryDao {
++    @Insert(onConflict = OnConflictStrategy.IGNORE)
++    suspend fun insertGalleryIfAbsent(galleryInfo: GalleryEntity)
++
++    @Transaction
++    suspend fun putRemoteHistory(galleryInfo: GalleryEntity) {
++        insertGalleryIfAbsent(galleryInfo)
++        upsert(HistoryInfo(galleryInfo.gid))
++    }
++
+     @Query("SELECT HISTORY.* FROM HISTORY JOIN GALLERIES USING(GID) ORDER BY TIME")
+     suspend fun list(): List<HistoryInfo>
+ 
+diff --git a/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/ProgressDao.kt b/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/ProgressDao.kt
+index 28dea86..75f0a79 100644
+--- a/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/ProgressDao.kt
++++ b/core/data/src/commonMain/kotlin/com/ehviewer/core/database/dao/ProgressDao.kt
+@@ -4,6 +4,7 @@ import androidx.room.Dao
+ import androidx.room.Insert
+ import androidx.room.OnConflictStrategy
+ import androidx.room.Query
++import androidx.room.Transaction
+ import androidx.room.Upsert
+ import com.ehviewer.core.database.model.ProgressInfo
+ import kotlinx.coroutines.flow.Flow
+@@ -13,6 +14,22 @@ interface ProgressDao {
+     @Query("SELECT IFNULL(PAGE, 0) FROM PROGRESS WHERE GID = :gid")
+     suspend fun getPage(gid: Long): Int
+ 
++    @Query("SELECT PAGE FROM PROGRESS WHERE GID = :gid")
++    suspend fun getPageOrNull(gid: Long): Int?
++
++    @Query("SELECT IFNULL(PAGE, 0) FROM DOWNLOADS LEFT JOIN PROGRESS USING(GID) WHERE GID = :gid")
++    suspend fun getDownloadedPage(gid: Long): Int?
++
++    @Query("SELECT EXISTS(SELECT 1 FROM DOWNLOADS WHERE GID = :gid)")
++    suspend fun isDownloaded(gid: Long): Boolean
++
++    @Transaction
++    suspend fun putDownloadedPage(gid: Long, page: Int): Boolean {
++        if (!isDownloaded(gid)) return false
++        upsert(ProgressInfo(gid, page))
++        return true
++    }
++
+     @Query("SELECT IFNULL(PAGE, 0) FROM PROGRESS WHERE GID = :gid")
+     fun getPageFlow(gid: Long): Flow<Int>
+ 
+diff --git a/core/i18n/src/commonMain/moko-resources/base/strings.xml b/core/i18n/src/commonMain/moko-resources/base/strings.xml
+index d134586..3a9f500 100644
+--- a/core/i18n/src/commonMain/moko-resources/base/strings.xml
++++ b/core/i18n/src/commonMain/moko-resources/base/strings.xml
+@@ -632,4 +632,36 @@
+     <string name="blocked_image">Blocked image</string>
+     <string name="show_blocked_image">Show blocked image</string>
+     <!-- Tachiyomi Reader End-->
++    <!-- LAN sharing -->
++    <string name="lan_title">LAN sharing</string>
++    <string name="lan_share">Share downloads over LAN</string>
++    <string name="lan_permission_required">Allow nearby devices access to share downloads or connect over the local network. If the prompt no longer appears, allow it in system app settings.</string>
++    <string name="lan_grant_permission">Allow local network access</string>
++    <string name="lan_share_address">Address</string>
++    <string name="lan_share_token">Pairing token</string>
++    <string name="lan_edit_share_token">Set pairing token</string>
++    <string name="lan_share_token_hint">1–128 ASCII letters, numbers or symbols, without spaces</string>
++    <string name="lan_share_token_unset">Generated when sharing starts, or set your own</string>
++    <string name="lan_share_token_invalid">Use 1–128 ASCII letters, numbers or symbols, without spaces</string>
++    <string name="lan_share_token_save_failed">Could not save the token. Please try again.</string>
++    <string name="lan_connect_title">Connect to server</string>
++    <string name="lan_address_hint">e.g. 192.168.1.2:8347</string>
++    <string name="lan_token_hint">Pairing token</string>
++    <string name="lan_connect">Connect</string>
++    <string name="lan_disconnect">Disconnect</string>
++    <string name="lan_refresh">Refresh</string>
++    <string name="lan_state_disconnected">Disconnected</string>
++    <string name="lan_state_connecting">Connecting…</string>
++    <string name="lan_state_connected">Connected</string>
++    <string name="lan_state_unreachable">Server unreachable</string>
++    <string name="lan_state_auth_failed">Authorization failed</string>
++    <string name="lan_remote_empty">No remote galleries</string>
++    <string name="lan_remote_archived">Archived gallery (cbz) is not supported for remote reading yet</string>
++    <string name="lan_download_target">Download location</string>
++    <string name="lan_download_to_remote">Cache on server</string>
++    <string name="lan_remote_download_added">Submitted to the server download queue</string>
++    <string name="lan_remote_download_failed">Submitted %1$d/%2$d items. The remaining tasks failed; check the server connection and pairing token.</string>
++    <string name="lan_download_to_local">Download on this device</string>
++    <string name="lan_remote_badge">Remote</string>
++    <!-- LAN sharing End-->
+ </resources>
+diff --git a/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml b/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
+index 6244d7e..ab068e9 100644
+--- a/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
++++ b/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
+@@ -614,4 +614,36 @@
+     <string name="blocked_image">已屏蔽的图片</string>
+     <string name="show_blocked_image">显示已屏蔽的图片</string>
+     <!-- Tachiyomi Reader End-->
+-</resources>
+\ No newline at end of file
++    <!-- LAN sharing -->
++    <string name="lan_title">局域网共享</string>
++    <string name="lan_share">通过局域网共享下载</string>
++    <string name="lan_permission_required">共享下载和连接主设备需要“附近的设备”权限。若授权窗口不再弹出，请在系统应用设置中允许此权限。</string>
++    <string name="lan_grant_permission">允许局域网访问</string>
++    <string name="lan_share_address">地址</string>
++    <string name="lan_share_token">配对令牌</string>
++    <string name="lan_edit_share_token">设置配对令牌</string>
++    <string name="lan_share_token_hint">1–128 个英文字母、数字或英文符号，不含空格</string>
++    <string name="lan_share_token_unset">开启共享时自动生成，也可以自行设置</string>
++    <string name="lan_share_token_invalid">请输入 1–128 个英文字母、数字或英文符号，不含空格</string>
++    <string name="lan_share_token_save_failed">令牌保存失败，请重试。</string>
++    <string name="lan_connect_title">连接主设备</string>
++    <string name="lan_address_hint">例如 192.168.1.2:8347</string>
++    <string name="lan_token_hint">配对令牌</string>
++    <string name="lan_connect">连接</string>
++    <string name="lan_disconnect">断开</string>
++    <string name="lan_refresh">刷新</string>
++    <string name="lan_state_disconnected">未连接</string>
++    <string name="lan_state_connecting">连接中…</string>
++    <string name="lan_state_connected">已连接</string>
++    <string name="lan_state_unreachable">主设备不可达</string>
++    <string name="lan_state_auth_failed">授权失效</string>
++    <string name="lan_remote_empty">暂无远程画册</string>
++    <string name="lan_remote_archived">已归档(cbz)的画册暂不支持远程阅读</string>
++    <string name="lan_download_target">下载位置</string>
++    <string name="lan_download_to_remote">缓存到主设备</string>
++    <string name="lan_remote_download_added">已提交到主设备下载队列</string>
++    <string name="lan_remote_download_failed">已提交 %1$d/%2$d 项，剩余任务提交失败，请检查主设备连接和配对令牌。</string>
++    <string name="lan_download_to_local">下载到本机</string>
++    <string name="lan_remote_badge">远程</string>
++    <!-- LAN sharing End-->
++</resources>
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index 1e9f96a..452a4b8 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -105,5 +105,7 @@ ktlint = "com.pinterest.ktlint:ktlint-cli:1.8.0"
+ okhttp-bom = { module = "com.squareup.okhttp3:okhttp-bom", version.ref = "okhttp" }
+ ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
+ ktor-client-okhttp = { module = "io.ktor:ktor-client-okhttp", version.ref = "ktor" }
++ktor-server-core = { module = "io.ktor:ktor-server-core", version.ref = "ktor" }
++ktor-server-cio = { module = "io.ktor:ktor-server-cio", version.ref = "ktor" }
+ 
+ logcat = "com.squareup.logcat:logcat:0.4"
