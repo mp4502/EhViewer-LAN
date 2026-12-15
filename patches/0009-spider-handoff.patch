@@ -1,0 +1,93 @@
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/spider/SpiderQueen.kt b/app/src/main/kotlin/com/hippo/ehviewer/spider/SpiderQueen.kt
+index 2fed1b0..ed38ff4 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/spider/SpiderQueen.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/spider/SpiderQueen.kt
+@@ -48,6 +48,7 @@ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.async
+ import kotlinx.coroutines.cancel
+ import kotlinx.coroutines.delay
++import kotlinx.coroutines.job
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.Semaphore
+@@ -58,7 +59,7 @@ import okio.FileNotFoundException
+ import okio.Path
+ import splitties.init.appCtx
+ 
+-class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineScope {
++class SpiderQueen private constructor(val galleryInfo: GalleryInfo, predecessor: Job?) : CoroutineScope {
+     override val coroutineContext = Dispatchers.IO + Job()
+ 
+     @Volatile
+@@ -71,7 +72,10 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
+     private val mFinishedPages = AtomicInt(0)
+     private val mSpiderListeners: MutableList<OnSpiderListener> = ArrayList()
+ 
++    @Volatile
+     private var mReadReference = 0
++
++    @Volatile
+     private var mDownloadReference = 0
+ 
+     fun addOnSpiderListener(listener: OnSpiderListener) {
+@@ -213,7 +217,11 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
+     }
+ 
+     private val prepareScope = CoroutineScope(coroutineContext + SupervisorJob())
+-    private val prepareJob = prepareScope.async { doPrepare() }
++    private val prepareJob = prepareScope.async {
++        // A just-closed reader may still be publishing its spider info or archiving files.
++        predecessor?.join()
++        doPrepare()
++    }
+     private val archiveJob = launch(start = CoroutineStart.LAZY) {
+         val failed = spiderDen.archive()
+         notifyAllPageDownloaded(failed)
+@@ -238,6 +246,7 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
+     private fun stop() {
+         val queenScope = this
+         launch {
++            prepareJob.join()
+             if (archiveJob.isActive) {
+                 archiveJob.join()
+             }
+@@ -439,20 +448,29 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
+         const val SPIDER_INFO_FILENAME = ".ehviewer"
+         private val sQueenMap = mutableMapOf<Long, SpiderQueen>()
+ 
++        @Synchronized
+         fun obtainSpiderQueen(galleryInfo: GalleryInfo, @Mode mode: Int): SpiderQueen {
+             val gid = galleryInfo.gid
+-            return (sQueenMap.getOrPut(gid) { SpiderQueen(galleryInfo) }).apply {
++            val previous = sQueenMap[gid]
++            val active = previous?.takeIf { it.mReadReference > 0 || it.mDownloadReference > 0 }
++            val queen = active ?: SpiderQueen(galleryInfo, previous?.coroutineContext?.job).also { sQueenMap[gid] = it }
++            return queen.apply {
+                 setMode(mode)
+                 launch { updateMode() }
+             }
+         }
+ 
++        @Synchronized
+         fun releaseSpiderQueen(queen: SpiderQueen, @Mode mode: Int) {
+             queen.run {
+                 clearMode(mode)
+                 if (mReadReference == 0 && mDownloadReference == 0) {
++                    coroutineContext.job.invokeOnCompletion {
++                        synchronized(Companion) {
++                            if (sQueenMap[galleryInfo.gid] === queen) sQueenMap.remove(galleryInfo.gid)
++                        }
++                    }
+                     stop()
+-                    sQueenMap.remove(galleryInfo.gid)
+                 } else {
+                     launch { updateMode() }
+                 }
+@@ -468,5 +486,7 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
+         private val showKeyLock = Mutex()
+         private val downloadDelay = Settings.downloadDelay.value.milliseconds
+         private var lastRequestTime = TimeSource.Monotonic.markNow()
++
++        @Volatile
+         var isDownloadMode = false
+             private set
