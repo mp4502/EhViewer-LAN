@@ -1,4 +1,4 @@
-"""Single-page reader with directional preloading."""
+"""Keyboard, swipe and continuous reading of a paired phone's gallery."""
 
 from functools import partial
 
@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import (
 
 from lan import parse_pages, parse_reader
 from pages import PageBuffer
+from strip import StripView
 
 
 class PageView(QGraphicsView):
@@ -109,9 +110,10 @@ class Reader(QWidget):
         self.title = QLabel(textFormat=Qt.PlainText)
         self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.mode = QComboBox()
-        self.mode.addItems(["单页正向", "单页反向"])
-        self.mode.setToolTip("正向按 → 翻到下一页，反向按 ← 翻到下一页。")
-        fit = QPushButton("适应窗口")
+        self.mode.addItems(["单页正向", "单页反向", "连续滚动"])
+        self.mode.setToolTip("正向按 → 翻到下一页，反向按 ← 翻到下一页。连续模式支持纵向滑动和空格滚动。")
+        self.mode.currentIndexChanged.connect(self.switch_mode)
+        self.fit = QPushButton("适应窗口")
         smaller = QPushButton("−")
         larger = QPushButton("+")
         fullscreen = QPushButton("全屏")
@@ -121,7 +123,7 @@ class Reader(QWidget):
         header.addWidget(back)
         header.addSpacing(8)
         header.addWidget(self.title, 1)
-        for button in (self.mode, smaller, fit, larger, fullscreen):
+        for button in (self.mode, smaller, self.fit, larger, fullscreen):
             header.addWidget(button)
 
         self.actions = QWidget()
@@ -143,9 +145,11 @@ class Reader(QWidget):
         self.view = PageView()
         self.view.turned.connect(self.turn)
         self.view.swiped.connect(self.horizontal_turn)
-        fit.clicked.connect(self.view.fit)
-        smaller.clicked.connect(lambda: self.view.magnify(0.8))
-        larger.clicked.connect(lambda: self.view.magnify(1.25))
+        self.strip = StripView(self.buffer)
+        self.strip.changed.connect(self.refresh)
+        self.fit.clicked.connect(lambda: self.canvas.fit())
+        smaller.clicked.connect(lambda: self.canvas.magnify(0.8))
+        larger.clicked.connect(lambda: self.canvas.magnify(1.25))
         self.message = QLabel(alignment=Qt.AlignCenter, wordWrap=True, textFormat=Qt.PlainText)
         self.retry = QPushButton("重试")
         self.retry.clicked.connect(self.retry_page)
@@ -159,6 +163,7 @@ class Reader(QWidget):
         self.content = QStackedWidget()
         self.content.addWidget(info)
         self.content.addWidget(self.view)
+        self.content.addWidget(self.strip)
 
         self.previous = QPushButton("上一页")
         self.previous.clicked.connect(lambda: self.turn(-1))
@@ -176,12 +181,16 @@ class Reader(QWidget):
         self.preload.setCurrentIndex(2)
         self.preload.setToolTip("沿阅读方向提前载入，图片只缓存在内存中。")
         self.preload.currentIndexChanged.connect(self.refresh)
+        self.retry_inline = QPushButton("重试此页")
+        self.retry_inline.clicked.connect(self.retry_page)
+        self.retry_inline.hide()
         footer = QHBoxLayout()
         footer.addWidget(self.preload)
         footer.addStretch()
         for control in (self.previous, self.number, self.total, self.next):
             footer.addWidget(control)
         footer.addStretch()
+        footer.addWidget(self.retry_inline)
         footer.addWidget(self.progress_retry)
 
         layout = QVBoxLayout(self)
@@ -192,9 +201,9 @@ class Reader(QWidget):
         layout.addLayout(footer)
         for key, action in (
             ("Left", lambda: self.horizontal_turn(-1)), ("Right", lambda: self.horizontal_turn(1)),
-            ("Up", lambda: self.turn(-1)), ("Down", lambda: self.turn(1)),
-            ("PgUp", lambda: self.turn(-1)), ("PgDown", lambda: self.turn(1)),
-            ("Shift+Space", lambda: self.turn(-1)), ("Space", lambda: self.turn(1)),
+            ("Up", lambda: self.advance(-1, True)), ("Down", lambda: self.advance(1, True)),
+            ("PgUp", lambda: self.advance(-1)), ("PgDown", lambda: self.advance(1)),
+            ("Shift+Space", lambda: self.advance(-1)), ("Space", lambda: self.advance(1)),
             ("Home", lambda: self.show_page(0)), ("End", lambda: self.show_page(len(self.pages) - 1)),
             ("R", self.retry_page),
             ("F11", self.toggle_fullscreen), ("Escape", self.escape),
@@ -202,8 +211,24 @@ class Reader(QWidget):
             shortcut = QShortcut(QKeySequence(key), self, activated=action)
             shortcut.setContext(Qt.WidgetWithChildrenShortcut)
 
+    @property
+    def canvas(self):
+        return self.strip if self.mode.currentIndex() == 2 else self.view
+
     def horizontal_turn(self, delta):
         self.turn(-delta if self.mode.currentIndex() == 1 else delta)
+
+    def advance(self, delta, small=False):
+        if self.canvas is self.strip:
+            step = 80 if small else round(self.strip.viewport().height() * 0.9)
+            self.strip.move_by(delta * step)
+        else:
+            self.turn(delta)
+
+    def switch_mode(self):
+        self.fit.setText("适应宽度" if self.canvas is self.strip else "适应窗口")
+        if self.pages:
+            self.show_page(self.index)
 
     def toggle_fullscreen(self):
         window = self.window()
@@ -232,6 +257,7 @@ class Reader(QWidget):
 
     def reset(self):
         self.client.cancel_all()
+        self.strip.clear()
         self.buffer.reset()
         self.gallery = None
         self.leaving = False
@@ -240,6 +266,7 @@ class Reader(QWidget):
         self.latest_page = None
         self.setEnabled(True)
         self.progress_retry.hide()
+        self.retry_inline.hide()
         self.feedback.clear()
         self.pages = []
         self.index = 0
@@ -343,8 +370,19 @@ class Reader(QWidget):
     def show_page(self, index):
         if self.leaving or not 0 <= index < len(self.pages):
             return
-        self.set_index(index)
+        if self.canvas is self.strip:
+            if self.content.currentWidget() is not self.strip:
+                self.view.scene().clear()
+                self.content.setCurrentWidget(self.strip)
+                self.strip.start(index)
+            else:
+                self.strip.jump(index)
+        else:
+            self.strip.clear()
+            self.set_index(index)
         self.refresh()
+        if self.content.currentWidget() is self.canvas:
+            self.canvas.setFocus()
 
     def set_index(self, index):
         if index != self.index:
@@ -359,18 +397,27 @@ class Reader(QWidget):
     def refresh(self, _=None):
         if self.leaving or not self.pages:
             return
-        visible = (self.index,)
+        continuous = self.canvas is self.strip
+        if continuous:
+            self.strip.refresh()
+            current, visible = self.strip.page_window()
+            if self.buffer.current is None or current != self.index or self.number.value() != current + 1:
+                self.set_index(current)
+        else:
+            visible = (self.index,)
         previous = self.buffer.current
         self.buffer.focus(self.index, visible, self.direction, self.preload.currentData())
         error = self.buffer.errors.get(self.index)
-        if self.index not in self.cache:
-            self.view.scene().clear()
-            self.notice(error or "正在载入图片…", bool(error))
-            return
-        if previous != self.index or self.content.currentWidget() is not self.view:
-            self.content.setCurrentWidget(self.view)
-            self.view.display(self.cache[self.index])
-            self.view.setFocus()
+        self.retry_inline.setVisible(continuous and bool(error))
+        if not continuous:
+            if self.index not in self.cache:
+                self.view.scene().clear()
+                self.notice(error or "正在载入图片…", bool(error))
+                return
+            if previous != self.index or self.content.currentWidget() is not self.view:
+                self.content.setCurrentWidget(self.view)
+                self.view.display(self.cache[self.index])
+                self.view.setFocus()
         self.update_actions()
         if self.client.phone_library and self.index in self.cache and self.latest_page != self.index:
             self.latest_page = self.index

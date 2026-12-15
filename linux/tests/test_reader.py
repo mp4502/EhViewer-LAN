@@ -6,8 +6,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 
-from PyQt5.QtCore import QBuffer, QIODevice, QPoint, Qt
-from PyQt5.QtGui import QImage
+from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QPoint, QPointF, Qt
+from PyQt5.QtGui import QImage, QMouseEvent, QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
@@ -34,6 +34,8 @@ class Phone(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/phone/page/7/"):
             index = int(self.path.rsplit("/", 1)[1])
             self.server.page_requests.append(index)
+            if index == self.server.fail_page:
+                status = 503
             payload = self.server.image
         elif self.path == "/api/downloads":
             payload = [{"state": 3, "info": {"gid": 7, "titleJpn": "山海", "pages": 4}}]
@@ -81,6 +83,7 @@ class ReaderTest(unittest.TestCase):
         self.phone.enhanced = False
         self.phone.writes = []
         self.phone.page_requests = []
+        self.phone.fail_page = None
         self.phone.offline = Event()
         self.phone.expired = Event()
         self.phone.fetching = Event()
@@ -214,3 +217,72 @@ class ReaderTest(unittest.TestCase):
         self.wait_for(self.window.library.isVisible)
         self.assertFalse(reader.buffer.loading)
         self.assertFalse(reader.cache)
+
+    def test_continuous_wheel_drag_keys_and_mode_switch(self):
+        reader = self.open_reader(2)
+        strip = reader.strip
+        self.assertTrue(strip.isVisible())
+        self.assertEqual(self.phone.page_requests, [2])
+        bar = strip.verticalScrollBar()
+        before = bar.value()
+        QTest.keyClick(strip, Qt.Key_Down)
+        self.assertGreater(bar.value(), before)
+        target = strip.viewport()
+        before = bar.value()
+        start = QPoint(220, 240)
+        QTest.mousePress(target, Qt.LeftButton, pos=start)
+        move = QMouseEvent(QEvent.MouseMove, QPointF(220, 120), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+        self.app.sendEvent(target, move)
+        QTest.mouseRelease(target, Qt.LeftButton, pos=QPoint(220, 120))
+        self.assertEqual(bar.value(), before + 120)
+        self.app.sendEvent(target, QWheelEvent(
+            QPointF(start), QPointF(target.mapToGlobal(start)), QPoint(0, -90), QPoint(),
+            Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False,
+        ))
+        self.assertEqual(bar.value(), before + 210)
+        # Reveal only the top of the next page. It should load without being
+        # marked as read until it reaches the centre of the viewport.
+        bar.setValue(strip.tops[3] - 100)
+        self.wait_for(lambda: 3 in reader.cache)
+        self.assertEqual(reader.index, 2)
+        self.assertEqual(len(self.phone.writes), 1)
+        QTest.keyClick(strip, Qt.Key_Space)
+        self.wait_for(lambda: reader.latest_page == 3 and not reader.sending_progress)
+        self.assertEqual(reader.number.value(), 4)
+        strip.magnify(1.25)
+        self.window.resize(740, 570)
+        QTest.qWait(30)
+        self.assertEqual(reader.index, 3)
+        reader.save.click()
+        self.wait_for(lambda: not reader.busy)
+        self.assertEqual(self.phone.writes[-1], ("/api/phone/7/save", {"page": 3}))
+        reader.mode.setCurrentIndex(0)
+        self.assertTrue(reader.view.isVisible())
+        self.assertEqual(reader.index, 3)
+        self.assertEqual(self.phone.page_requests.count(3), 1)
+        QTest.keyClick(reader.view, Qt.Key_Home)
+        self.wait_for(lambda: reader.latest_page == 0)
+        reader.mode.setCurrentIndex(2)
+        QTest.keyClick(strip, Qt.Key_End)
+        self.wait_for(lambda: reader.latest_page == 4 and not reader.sending_progress)
+        self.assertFalse(reader.next.isEnabled())
+        self.window.disconnect_phone()
+        self.assertFalse(reader.cache)
+        self.assertFalse(strip.tops)
+        self.assertFalse(self.window.client.pending)
+
+    def test_continuous_failure_does_not_save_or_record_missing_page(self):
+        reader = self.open_reader(2)
+        self.phone.fail_page = 3
+        reader.next.click()
+        self.wait_for(reader.retry_inline.isVisible)
+        self.assertTrue(reader.strip.isVisible())
+        self.assertFalse(reader.save.isEnabled())
+        self.assertEqual(reader.latest_page, 2)
+        self.assertEqual(self.phone.page_requests, [2, 3])
+        self.phone.fail_page = None
+        QTest.keyClick(reader.strip, Qt.Key_R)
+        self.wait_for(lambda: reader.latest_page == 3)
+        self.assertTrue(reader.save.isEnabled())
+        self.assertFalse(reader.retry_inline.isVisible())
+        self.assertEqual(self.phone.page_requests, [2, 3, 3])
