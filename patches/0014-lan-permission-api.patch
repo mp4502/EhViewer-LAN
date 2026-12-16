@@ -1,0 +1,27 @@
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt b/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt
+index 82a416e..9da72c2 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ui/screen/DownloadsScreen.kt
+@@ -2,6 +2,7 @@ package com.hippo.ehviewer.ui.screen
+ 
+ import android.Manifest
+ import android.content.Context
++import android.os.Build
+ import android.view.ViewConfiguration
+ import androidx.activity.compose.rememberLauncherForActivityResult
+ import androidx.activity.result.contract.ActivityResultContracts
+@@ -873,10 +874,11 @@ private fun RemoteDownloadsPane(
+ 
+     fun withAccess(action: suspend () -> Unit) {
+         if (permissionAction != null) return
+-        permissionGranted = LANPermission.isGranted()
+-        if (permissionGranted) {
++        val granted = LANPermission.isGranted()
++        permissionGranted = granted
++        if (granted) {
+             scope.launch { action() }
+-        } else {
++        } else if (Build.VERSION.SDK_INT >= 37) {
+             permissionAction = action
+             permissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+         }
