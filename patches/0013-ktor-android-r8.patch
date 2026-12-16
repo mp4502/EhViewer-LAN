@@ -1,0 +1,15 @@
+diff --git a/app/proguard-rules.pro b/app/proguard-rules.pro
+index ef57f28..d3f4c80 100644
+--- a/app/proguard-rules.pro
++++ b/app/proguard-rules.pro
+@@ -18,6 +18,10 @@
+ # Ktor logger
+ -dontwarn org.slf4j.impl.StaticLoggerBinder
+ 
++# Ktor's optional IntelliJ debugger probe handles missing JVM management APIs.
++-dontwarn java.lang.management.ManagementFactory
++-dontwarn java.lang.management.RuntimeMXBean
++
+ # https://issuetracker.google.com/222232895
+ -dontwarn androidx.window.extensions.**
+ -dontwarn androidx.window.sidecar.Sidecar*
